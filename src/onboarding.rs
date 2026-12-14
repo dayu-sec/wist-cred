@@ -557,6 +557,36 @@ mod tests {
     }
 
     #[test]
+    fn the_script_rewrites_roles_at_runtime() {
+        // 内嵌的 cred.toml 是签发瞬间的快照；`--roles` 在登记时才更新注册表。
+        // 脚本必须在落盘后用本次 `PEER_ROLES` 覆盖 `[verify] roles`，否则
+        // “命令里带了调用方却还是旧的/空的”会一直复现。
+        let ca = "-----BEGIN CERTIFICATE-----\nCA\n-----END CERTIFICATE-----\n";
+        let script = render_script(
+            &peer_for("wist-center", &[]),
+            ca,
+            "https://cred.internal/x",
+            None,
+            None,
+            None,
+        )
+        .expect("render");
+
+        assert!(
+            script.contains("if [[ -n \"$PEER_ROLES\" ]]; then"),
+            "runtime override must be guarded by --roles"
+        );
+        assert!(
+            script.contains("line=\"roles = ${roles_json}\""),
+            "must rewrite the roles line from the runtime flag"
+        );
+        assert!(
+            script.contains("/^[[:space:]]*#?[[:space:]]*roles[[:space:]]*=/ "),
+            "must replace both the real and the commented placeholder"
+        );
+    }
+
+    #[test]
     fn cred_toml_carries_reported_roles_when_any() {
         let ca = "-----BEGIN CERTIFICATE-----\nCA\n-----END CERTIFICATE-----\n";
 

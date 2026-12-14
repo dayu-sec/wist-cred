@@ -14,6 +14,8 @@
 //! | `POST /api/v1/peers/{name}/enrollment-tickets` | 签一张**一次性**接入券 |
 //! | `DELETE /api/v1/peers/{name}` | 删除一个认证系统（**不吊销**它已签发的凭据；名字进墓碑） |
 //! | `GET  /enroll/{token}/join.sh` | 取出接入脚本（只有公开材料 + 券） |
+//! | `GET  /enroll/{token}/peer` | 只读的认证系统登记信息（收数地址 / 角色 / 证书名；**不消耗**券） |
+//! | `GET  /enroll/{token}/bundle` | 自注册所需的公开材料（client CA / 验签公钥；**不消耗**券） |
 //! | `POST /enroll/{token}/certificate` | X 交 CSR 换自己的服务器证书（**兑现券**） |
 //! | `GET  /healthz` / `GET /version` | 探针 |
 //!
@@ -121,6 +123,8 @@ pub fn router(state: AppState) -> Router {
         .route("/enroll/{token}/join.sh", get(fetch_script))
         // 自注册（`cred-peer` 初始化）所需的公开材料：与 `join.sh` 同权（券授权、不消耗）。
         .route("/enroll/{token}/bundle", get(enroll_bundle))
+        // 只读的登记事实：接入前确认 cred 侧的收数地址 / 角色 / 证书名，不烧券。
+        .route("/enroll/{token}/peer", get(enroll_peer_info))
         .route("/enroll/{token}/certificate", post(enroll_peer))
         // 未匹配路由 / 方法不对也走同一个信封：页面只认 `error.code`，不该为它们开分支。
         .fallback(unknown_route)
@@ -176,13 +180,15 @@ async fn landing() -> impl IntoResponse {
             "DELETE /api/v1/peers/{name}",
             "POST /api/v1/peers/{name}/enrollment-tickets",
             "GET  /enroll/{token}/join.sh",
+            "GET  /enroll/{token}/peer",
+            "GET  /enroll/{token}/bundle",
             "POST /enroll/{token}/certificate",
         ],
         "auth": "requests under /api/v1 need `Authorization: Bearer <password>` in token mode \
                  (the page asks for it) \
                  — except GET /api/v1/version (probe: no credentials) and the /enroll/{token}/… family, \
                  which is authorised by the one-time ticket itself \
-                 (join.sh: re-fetchable, certificate: single use)",
+                 (join.sh / peer / bundle: re-fetchable, certificate: single use)",
     }))
 }
 
@@ -623,6 +629,59 @@ async fn enroll_bundle(
                 .signing_key
                 .as_ref()
                 .map(|key| key.public_hex()),
+            "enroll_path": format!("/enroll/{token}/certificate"),
+        })),
+    )
+        .into_response()
+}
+
+/// 只读的认证系统登记信息：**券授权、不消耗、可重复取**。
+///
+/// 用途：接入前确认 cred 侧的登记事实（收数地址 / 角色 / 证书名），不必先拿到管理面
+/// 口令，也不会因为“看一眼”把券烧掉。只回非敏感字段 —— 摘要表、私钥、签发公钥都
+/// 不在里面（公钥走 `/bundle`）。
+///
+/// 为什么地址可以给：收数地址是部署登记的事实（可由 DNS 推出来），不是秘密；真正的
+/// 秘密是券本身。把它藏在管理面之后，运维就得为了对一下地址先去要口令。
+async fn enroll_peer_info(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    AxumPath(token): AxumPath<String>,
+) -> Response {
+    if peer_denied(&state.config, peer.ip()) {
+        log::warn!("untrusted peer tried to read enrollment peer info: {peer}");
+        return err(
+            StatusCode::UNAUTHORIZED,
+            "untrusted_peer",
+            "peer is not in server.trusted_peers",
+        );
+    }
+    let Some(ticket) = state.boarding.peek(&token) else {
+        return err(
+            StatusCode::GONE,
+            "script_link_expired",
+            "this onboarding link is unknown, expired, or already used; mint a new one",
+        );
+    };
+    let Some(target) = state.peers.get(&ticket.peer) else {
+        return err(
+            StatusCode::GONE,
+            "script_link_expired",
+            "this onboarding link is no longer usable",
+        );
+    };
+    let mut out = HeaderMap::new();
+    out.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    (
+        StatusCode::OK,
+        out,
+        Json(json!({
+            "peer": target.name,
+            "host": target.host,
+            "endpoint": target.endpoint,
+            "healthz": target.probe_url(),
+            "roles": target.roles,
+            "install_dir": target.install_dir,
             "enroll_path": format!("/enroll/{token}/certificate"),
         })),
     )
@@ -2032,6 +2091,8 @@ mod tests {
             "DELETE /api/v1/peers/{name}",
             "POST /api/v1/peers/{name}/enrollment-tickets",
             "GET  /enroll/{token}/join.sh",
+            "GET  /enroll/{token}/peer",
+            "GET  /enroll/{token}/bundle",
             "POST /enroll/{token}/certificate",
         ] {
             assert!(endpoints.contains(&route), "landing is missing {route}");
@@ -3840,6 +3901,58 @@ mod tests {
             )
             .await;
         assert_eq!(status, StatusCode::OK, "ticket was burnt: {issued}");
+    }
+
+    #[tokio::test]
+    async fn the_peer_info_is_read_only_and_never_burns_the_ticket() {
+        let harness = Harness::new()
+            .with_signer()
+            .with_peer("wist-ingest", "ingest.internal");
+        let uri = mint_enroll_uri(&harness, "wist-ingest").await;
+        let info_uri = uri.replace("/certificate", "/peer");
+
+        for attempt in 1..=2 {
+            let (status, info) = harness
+                .call("GET", &info_uri, None, "127.0.0.1", None)
+                .await;
+            assert_eq!(status, StatusCode::OK, "attempt {attempt}: {info}");
+            assert_eq!(info["peer"], "wist-ingest");
+            assert_eq!(info["host"], "ingest.internal");
+            assert_eq!(
+                info["endpoint"],
+                "https://ingest.internal:19443/api/v1/internal/credentials"
+            );
+            assert_eq!(info["healthz"], "https://ingest.internal:19443/healthz");
+            assert_eq!(info["roles"], json!(["investigation:run", "read"]));
+            assert_eq!(info["enroll_path"], uri);
+            // 公开材料走 /bundle；这里不该把摘要 / 私钥 / 公钥混进来。
+            assert!(info.get("client_ca_pem").is_none());
+            assert!(info.get("issuer_signing_pub").is_none());
+        }
+
+        // 看过两次之后，同一张券仍然能兑换证书。
+        let (status, issued) = harness
+            .call(
+                "POST",
+                &uri,
+                None,
+                "127.0.0.1",
+                Some(json!({ "certificate_signing_request": csr() })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "ticket was burnt: {issued}");
+    }
+
+    #[tokio::test]
+    async fn the_peer_info_of_an_unknown_ticket_is_gone() {
+        let harness = Harness::new()
+            .with_signer()
+            .with_peer("wist-ingest", "ingest.internal");
+        let (status, body) = harness
+            .call("GET", "/enroll/wot_deadbeef/peer", None, "127.0.0.1", None)
+            .await;
+        assert_eq!(status, StatusCode::GONE, "{body}");
+        assert_eq!(body["error"]["code"], "script_link_expired");
     }
 
     #[tokio::test]

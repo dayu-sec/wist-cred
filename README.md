@@ -32,6 +32,7 @@ Wist **凭据服务**（设计文档里的 **C**）。
 | `POST /api/v1/peers/{name}/endpoint` | 改收数地址（`null` = 撤销地址：随后不再探、不再推，也不能接入） |
 | `POST /api/v1/peers/{name}/enrollment-tickets` | 签一张**一次性**接入券（默认 900s） |
 | `GET /enroll/{token}/join.sh` | 取出接入脚本（**只有公开材料 + 券，无任何私钥**） |
+| `GET /enroll/{token}/peer` | 只读的登记事实：`host` / `endpoint` / `healthz` / `roles` / `install_dir`（券授权、**不消耗**、可重复取） |
 | `GET /enroll/{token}/bundle` | 自注册用的公开材料：`client_ca_pem` / `issuer_signing_pub`（券授权、**不消耗**、可重复取） |
 | `POST /enroll/{token}/certificate` | X 交 CSR 换自己的服务器证书（**兑现券**，一次性） |
 | `GET /healthz` / `GET /version` | 探针 |
