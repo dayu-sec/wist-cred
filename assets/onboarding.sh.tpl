@@ -249,7 +249,7 @@ csr_escaped="$(awk '{ gsub(/\\/, "\\\\"); gsub(/"/, "\\\""); printf "%s\\n", $0 
 # 角色 → JSON 字符串数组（BSD awk 不接受在 ? 前换行，保持单行表达式）。
 roles_json='[]'
 if [[ -n "$PEER_ROLES" ]]; then
-  roles_json="$(printf '%s' "$PEER_ROLES" | tr ',' '\n' | awk '{ gsub(/^[ \t]+|[ \t]+$/, ""); if ($0 != "") printf "%s\"%s\"", (n++ ? "," : ""), $0 } END{ }')"
+  roles_json="$(printf '%s' "$PEER_ROLES" | tr ',' '\n' | awk '{ gsub(/^[ \t]+|[ \t]+$/, ""); if ($0 != "") printf "%s\"%s\"", (n++ ? ", " : ""), $0 } END{ }')"
   roles_json="[${roles_json}]"
 fi
 
@@ -313,6 +313,19 @@ fi
 cat >"$CRED_FILE" <<'WIST_CRED_TOML'
 __CRED_TOML__
 WIST_CRED_TOML
+# 内嵌的 cred.toml 是**签发那一刻**按 cred 里已登记角色渲染的；本次 `--roles` 更新的是
+# 对方注册表，改不了已经渲染好的这段文本 —— 不补这一行，开开放面的 `api` 角色就落不了盘。
+# 以本次上报的 `PEER_ROLES` 为准，替换（或补上）`[verify]` 里的 roles 一行。
+if [[ -n "$PEER_ROLES" ]]; then
+  _roles_tmp="${CRED_FILE}.roles.$$"
+  awk -v line="roles = ${roles_json}" '
+    /^[[:space:]]*#?[[:space:]]*roles[[:space:]]*=/ { if (!done) { print line; done = 1 }; next }
+    { print }
+    END { if (!done) print line }
+  ' "$CRED_FILE" >"${_roles_tmp}" \
+    || die "更新 cred.toml 的 roles 失败：${CRED_FILE}"
+  mv "${_roles_tmp}" "$CRED_FILE"
+fi
 chmod 0644 "$CRED_FILE"
 say "cred.toml ✓（${CRED_FILE}）"
 

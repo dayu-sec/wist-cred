@@ -1,5 +1,20 @@
 # Changelog
 
+## [未发布]
+
+### 新增
+
+- `GET /enroll/{token}/peer`：券授权的只读登记信息（`host` / `endpoint` / `healthz` /
+  `roles` / `install_dir`），**不消耗**券。接入前可以直接核对 cred 侧的收数地址与
+  证书 SAN，不必先拿管理面口令。
+
+### 修复
+
+- **接入脚本现在会把 `--roles` 落到 `cred.toml`**：以前内嵌的 `cred.toml` 是**签发瞬间**按
+  cred 里已登记角色渲染的，首次带 `--roles` 只更新了 cred 侧注册表，本地文件仍是空的（注释态）；
+  开开放面时 `cred_role_any` 会判失败，只能再开一张券重跑。现在脚本按本次上报的
+  `PEER_ROLES` 替换/补上 `[verify] roles` 一行。
+
 ## [0.8.2-alpha] - 2026-11-07
 
 ### 变更（破坏性）：推送失败分成三类，错误体改用生态统一形状
