@@ -168,9 +168,9 @@ cargo run --example closed_loop
 `examples/peer_example.rs`：一个**真的**双向认证服务，就是「下游怎么接」的样板
 （依赖 crates.io 上的 `wist-cred-peer`，不引本地 path）。
 
-它**跟本服务一起发**，但走**独立镜像**（一个镜像一个二进制）：`wist-cred:vX.Y.Z-example`
-（同一个包名 + `-example` 后缀，ghcr / TCR 双推）——部署栈的 demo peer 就拉这个镜像，
-现场不需要 Rust、也不需要多一个包名。
+它随 release tarball 一起出（`wist-cred-example` 二进制），**不再由 CI 单独构建/推送 `-example` 镜像**
+（需要容器时用 `docker/Dockerfile.example` 自行构建）；部署栈的 demo peer 需相应改用
+tarball 二进制或旧 tag 的镜像。
 
 ```sh
 cargo run --example peer_example -- --listen 127.0.0.1:19443 --dir ./certs \

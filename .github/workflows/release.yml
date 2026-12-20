@@ -107,18 +107,14 @@ jobs:
           # 否则 :latest 会指向预发布产物，而 wist-cred-stack 是按固定 tag 拉镜像的。
           ghcr="ghcr.io/${{ github.repository }}"
           tags="$ghcr:${{ github.ref_name }}"
-          # 示例验证方：同包名 + `-example` 后缀（GHCR 只允许推本仓同名包，另起包名会被拒）。
-          example_tags="$ghcr:${{ github.ref_name }}-example"
           case "${{ github.ref_name }}" in
             *-*)
               ;;
             *)
               tags="$(printf '%s\n%s' "$tags" "$ghcr:latest")"
-              example_tags="$(printf '%s\n%s' "$example_tags" "$ghcr:latest-example")"
               ;;
           esac
           printf 'tags<<__EOF__\n%s\n__EOF__\n' "$tags" >> "$GITHUB_OUTPUT"
-          printf 'example_tags<<__EOF__\n%s\n__EOF__\n' "$example_tags" >> "$GITHUB_OUTPUT"
 
       - name: Build and push
         uses: docker/build-push-action@v6
@@ -126,16 +122,6 @@ jobs:
           context: docker
           push: true
           tags: ${{ steps.meta.outputs.tags }}
-          platforms: linux/amd64,linux/arm64
-
-      # 示例验证方：同一个仓、同一套二进制产物，只是另一个镜像（一个镜像一个二进制）。
-      - name: Build and push (example)
-        uses: docker/build-push-action@v6
-        with:
-          context: docker
-          file: docker/Dockerfile.example
-          push: true
-          tags: ${{ steps.meta.outputs.example_tags }}
           platforms: linux/amd64,linux/arm64
 
   # 3. 发布 tarball 到 GitHub Release
