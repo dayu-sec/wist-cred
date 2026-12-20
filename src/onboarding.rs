@@ -116,18 +116,48 @@ pub fn render_script(
     peer: &Peer,
     client_ca_pem: &str,
     enroll_url: &str,
-    issuer_public_hex: Option<&str>,
+    issuer_public_line: Option<&str>,
+    config_path: Option<&str>,
+    restart_cmd: Option<&str>,
+) -> anyhow::Result<String> {
+    render_script_with_trust(
+        peer,
+        client_ca_pem,
+        enroll_url,
+        issuer_public_line,
+        None,
+        None,
+        config_path,
+        restart_cmd,
+    )
+}
+
+/// 同 [`render_script`]，并带上 trust bundle 验签公钥与 issuer root 公钥（均为可选，公钥行格式）。
+pub fn render_script_with_trust(
+    peer: &Peer,
+    client_ca_pem: &str,
+    enroll_url: &str,
+    issuer_public_line: Option<&str>,
+    trust_bundle_public_line: Option<&str>,
+    issuer_root_public_line: Option<&str>,
     config_path: Option<&str>,
     restart_cmd: Option<&str>,
 ) -> anyhow::Result<String> {
     if !client_ca_pem.contains("-----BEGIN") {
         anyhow::bail!("client CA is not a PEM");
     }
-    if let Some(hex) = issuer_public_hex
-        && (hex.len() != 64 || !hex.chars().all(|ch| ch.is_ascii_hexdigit()))
-    {
-        anyhow::bail!("issuer signing public key must be 32-byte hex");
-    }
+    validate_public_key_line("issuer signing public key", issuer_public_line)?;
+    validate_public_key_line("trust bundle signing public key", trust_bundle_public_line)?;
+    validate_public_key_lines("issuer root public key", issuer_root_public_line)?;
+    let issuer_public_line = issuer_public_line
+        .map(str::trim)
+        .filter(|line| !line.is_empty());
+    let trust_bundle_public_line = trust_bundle_public_line
+        .map(str::trim)
+        .filter(|line| !line.is_empty());
+    let issuer_root_public_line = issuer_root_public_line
+        .map(str::trim)
+        .filter(|line| !line.is_empty());
     Ok(TEMPLATE
         .replace("__PEER_NAME__", &shell_single_quoted(&peer.name))
         .replace("__PEER_HOST__", &shell_single_quoted(peer.host()))
@@ -136,8 +166,19 @@ pub fn render_script(
             &shell_single_quoted(&peer.roles.join(",")),
         )
         .replace("__ENROLL_URL__", &shell_single_quoted(enroll_url))
-        .replace("__ISSUER_SIGNING_PUB__", issuer_public_hex.unwrap_or(""))
-        .replace("__CRED_TOML__", &cred_toml(peer, issuer_public_hex))
+        .replace(
+            "__ISSUER_SIGNING_PUB__",
+            &shell_single_quoted(issuer_public_line.unwrap_or("")),
+        )
+        .replace(
+            "__TRUST_BUNDLE_SIGNING_PUB__",
+            &shell_single_quoted(trust_bundle_public_line.unwrap_or("")),
+        )
+        .replace(
+            "__ISSUER_ROOT_PUB__",
+            &shell_single_quoted(issuer_root_public_line.unwrap_or("")),
+        )
+        .replace("__CRED_TOML__", &cred_toml(peer, issuer_public_line))
         .replace(
             "__INSTALL_DIR__",
             // 材料目录是 peer 自己的属性（页面上为该认证系统存的），直接从 peer 取。
@@ -152,6 +193,29 @@ pub fn render_script(
             &shell_single_quoted(restart_cmd.unwrap_or("")),
         )
         .replace("__CLIENT_CA_PEM__", client_ca_pem.trim_end()))
+}
+
+/// 公钥行校验：空 = 不下发；非空必须是裸 64-hex（Ed25519）或 `<alg>:<hex>`（含 P-384）。
+fn validate_public_key_line(label: &str, value: Option<&str>) -> anyhow::Result<()> {
+    let Some(line) = value.map(str::trim).filter(|line| !line.is_empty()) else {
+        return Ok(());
+    };
+    wist_auth::signing::parse_verifier_key_line(line)
+        .map(|_| ())
+        .map_err(|err| anyhow::anyhow!("{label} is invalid: {err}"))
+}
+
+/// 多行公钥文件内容校验（每行一把；空行/`#` 注释忽略）：用于 root 轮换期多 root pin。
+fn validate_public_key_lines(label: &str, value: Option<&str>) -> anyhow::Result<()> {
+    let Some(text) = value.map(str::trim).filter(|text| !text.is_empty()) else {
+        return Ok(());
+    };
+    let keys = wist_auth::signing::parse_verifier_keys(text)
+        .map_err(|err| anyhow::anyhow!("{label} is invalid: {err}"))?;
+    if keys.is_empty() {
+        anyhow::bail!("{label} contains no public key");
+    }
+    Ok(())
 }
 
 /// 渲染 `cred.toml` 的正文（脚本里只用 `cat > … <<'EOF'` 原样落盘，不再运行时拼 TOML）。
@@ -352,6 +416,14 @@ mod tests {
             "the link must never carry a private key"
         );
         assert!(script.starts_with("#!/usr/bin/env bash"));
+        assert!(
+            script.contains("ec_paramgen_curve:P-384"),
+            "join.sh must generate a P-384 key"
+        );
+        assert!(
+            !script.contains("rsa_keygen_bits"),
+            "join.sh must not generate RSA keys"
+        );
     }
 
     #[test]
@@ -469,13 +541,30 @@ mod tests {
         assert!(script.contains("券还没用掉"));
         // 管道进来的调用者没法“加个参数再跑”：必须给出**整条**可粘的命令。
         assert!(
-            script.contains("curl -fsSLk '${ENROLL_URL}' | bash -s -- --dir"),
+            script.contains("curl -fsSLk '${ENROLL_URL}' | bash -s -- --insecure --dir"),
             "报错里要带可直接重跑的完整命令"
+        );
+        assert!(
+            script.contains("bash -s -- --cacert '${CA_CERT}' --dir"),
+            "有 --cacert 时重跑命令也要带上 CA"
         );
         assert!(
             script.contains("suggest_identity_dir"),
             "落点建议由栈里的实际目录决定，不能写死"
         );
+    }
+
+    #[test]
+    fn https_requires_an_explicit_tls_choice() {
+        // 不再静默默认 -k：https 入口必须明确选 --cacert 或 --insecure。
+        let peer = peer_for("wist-center", &[]);
+        let ca = "-----BEGIN CERTIFICATE-----\nCA\n-----END CERTIFICATE-----\n";
+        let script =
+            render_script(&peer, ca, "https://cred.internal/x", None, None, None).expect("render");
+        assert!(script.contains("https 入口必须校验 TLS"), "{script}");
+        assert!(script.contains("--cacert <cred 入口 CA>"), "{script}");
+        assert!(script.contains("--insecure"), "{script}");
+        assert!(script.contains("--cacert 与 --insecure 互斥"), "{script}");
     }
 
     #[test]
@@ -785,6 +874,90 @@ mod tests {
         let err = render_script(&peer, "not a pem", "https://x/y", None, None, None)
             .expect_err("must reject");
         assert!(err.to_string().contains("not a PEM"), "unexpected: {err}");
+    }
+
+    #[test]
+    fn trust_bundle_and_root_public_keys_are_embedded_with_dual_format_validation() {
+        let peer = peer_for("wist-center", &[]);
+        let ca = "-----BEGIN CERTIFICATE-----\nCA\n-----END CERTIFICATE-----\n";
+        let p384 = format!("ecdsa-p384-sha384:04{}", "ab".repeat(96));
+        let root = "cd".repeat(32);
+        let script = render_script_with_trust(
+            &peer,
+            ca,
+            "https://cred.internal/x",
+            Some(&"ab".repeat(32)),
+            Some(&p384),
+            Some(&root),
+            None,
+            None,
+        )
+        .expect("render");
+        assert!(
+            script.contains(&format!("TRUST_BUNDLE_PUB_LINE='{p384}'")),
+            "trust bundle public key must be embedded as a line"
+        );
+        assert!(script.contains(&format!("ISSUER_ROOT_PUB_LINE='{root}'")));
+        assert!(script.contains("trust-bundle-signing.pub"));
+        assert!(script.contains("issuer-root.pub"));
+        assert!(!script.contains("__TRUST_BUNDLE_SIGNING_PUB__"));
+        assert!(!script.contains("__ISSUER_ROOT_PUB__"));
+
+        // 过渡期多 root：允许两行（key 轮换时验证方双 pin）。
+        let root2 = format!("ecdsa-p384-sha384:04{}", "cd".repeat(96));
+        let multi_root = format!("{p384}\n{root2}");
+        let script = render_script_with_trust(
+            &peer,
+            ca,
+            "https://cred.internal/x",
+            Some(&"ab".repeat(32)),
+            Some(&p384),
+            Some(&multi_root),
+            None,
+            None,
+        )
+        .expect("multi-root render");
+        assert!(script.contains(&format!("ISSUER_ROOT_PUB_LINE='{multi_root}'")));
+        assert!(script.contains("issuer-root.pub"));
+
+        // 授权记录签名钥也接受 P-384 双格式行。
+        render_script(
+            &peer,
+            ca,
+            "https://cred.internal/x",
+            Some(&p384),
+            None,
+            None,
+        )
+        .expect("P-384 issuer line");
+
+        // 非法算法 / 非 hex 拒绝。
+        assert!(
+            render_script_with_trust(
+                &peer,
+                ca,
+                "https://cred.internal/x",
+                None,
+                Some("ecdsa-p384-sha384:zz"),
+                None,
+                None,
+                None,
+            )
+            .is_err()
+        );
+        assert!(
+            render_script_with_trust(
+                &peer,
+                ca,
+                "https://cred.internal/x",
+                None,
+                Some("not-a-key"),
+                None,
+                None,
+                None,
+            )
+            .is_err()
+        );
     }
 
     #[test]

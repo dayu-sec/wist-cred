@@ -1,5 +1,27 @@
 # Changelog
 
+## [0.10.0-alpha] - 2026-12-20
+
+### 新增
+
+- **trust bundle 与 issuer keyset**：
+  - 信任锚管理 API（`GET/POST/PUT/DELETE /api/v1/trust-anchors`，启用/禁用/删除，候选锚确认，过期预警）；
+  - `GET /api/v1/trust-bundle` 生成/摘要与签名，推送到各认证系统（mTLS），
+    `[trust] include_issuer_keys_in_bundle` 灰度开关与 `GET/PUT /api/v1/trust-bundle/settings`；
+  - issuer keyset：root 签名公钥集合、credential / trust-bundle 用途分离，
+    `POST /api/v1/issuer-keys` generate / activate / retire / rotate-trust-bundle；
+  - root 信任锚轮换：`POST /api/v1/issuer-keys/rotate-root` 两阶段双签→确认→收缩，
+    内置定时自动轮换（`issuer_root_rotate_days`）、可观察状态与 `root-rotations.json` 历史；
+  - 接入包下发 `issuer-root.pub` / `trust-bundle-signing.pub`，接入脚本与 `cred-peer` 自注册对齐 P-384。
+- **P-384 签发/验签**：credential 与 trust-bundle 签名钥支持 `ecdsa-p384-sha384`，
+  保留旧 Ed25519 只读兼容；keygen / onboarding 默认 P-384。
+
+### 变更
+
+- 推送与心跳透传 peer 能力（`bundle_issuer_keys` / `root_rotation` / `supported_sig_algs`）。
+- 认证系统页面 / API 展示 trust-bundle 与 issuer keyset 状态。
+- 启动错误信息补充签名目录丢失时的 `gops sys restore` 恢复指引。
+
 ## [0.9.0-alpha] - 2026-12-14
 
 ### 新增

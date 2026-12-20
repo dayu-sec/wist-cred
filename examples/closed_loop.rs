@@ -28,7 +28,7 @@ use tower::ServiceExt;
 use wist_auth::credential::{CredentialEntry, CredentialError, CredentialStore, StoreParams};
 use wist_cred::api::{self, AppState};
 use wist_cred::config::{
-    AuthMode, Config, IssueConfig, OnboardingConfig, ServerConfig, StorageConfig,
+    AuthMode, Config, IssueConfig, OnboardingConfig, ServerConfig, StorageConfig, TrustConfig,
 };
 use wist_cred::onboarding::TicketStore;
 use wist_cred::peers::{NewPeer, PeerRegistry};
@@ -68,6 +68,9 @@ async fn main() -> anyhow::Result<()> {
             // 本示例模拟“手工分发”（不走 push），所以不需要签发钥；
             // 真实推送会在这里配 Ed25519 私钥，X 侧开 require_signature 验签。
             signing_key: None,
+            signing_dir: None,
+            issuer_roots: Vec::new(),
+            issuer_root_rotate_days: 0,
         },
         push: None,
         onboarding: OnboardingConfig {
@@ -80,6 +83,12 @@ async fn main() -> anyhow::Result<()> {
             client_ca: None,
             peer_cert_ttl_seconds: 7_776_000,
             heartbeat_seconds: 0,
+        },
+        trust: TrustConfig {
+            store_path: dir.join("trust-anchors.json"),
+            expiry_warn_days: 30,
+            signing_key: None,
+            include_issuer_keys_in_bundle: false,
         },
     };
 
@@ -108,6 +117,8 @@ async fn main() -> anyhow::Result<()> {
         boarding: Arc::new(TicketStore::new(config.onboarding.script_ttl_seconds)),
         signer: None,
         peers,
+        trust: None,
+        issuer_keys: None,
     };
 
     // ── ① 签发 ──────────────────────────────────────────────

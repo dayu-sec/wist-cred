@@ -12,9 +12,9 @@
 # ⚠ 这条命令里带着一张**一次性券**：跑过一次就作废，别转发、别贴进 ticket。
 #
 # 用法：
-#   curl -fsSLk '<url>' | bash                                   # 落材料 + 生成 cred.toml
-#   curl -fsSLk '<url>' | bash -s -- --dir ./configs/wist-cred    # 指定落点目录
-#   curl -fsSLk '<url>' | bash -s -- --restart 'gops run stop && gops run start'
+#   curl -fsSLk '<url>' | bash -s -- --insecure                       # 首次接入，入口自签（显式跳过校验）
+#   curl -fsSL '<url>' | bash -s -- --cacert /path/cred-ca.pem        # 有入口 CA 时推荐
+#   curl -fsSLk '<url>' | bash -s -- --insecure --dir ./identity/x/cred
 # ─────────────────────────────────────────────────────────────────────────────
 set -euo pipefail
 
@@ -36,6 +36,7 @@ INSTALL_DIR="${WIST_CRED_INSTALL_DIR:-__INSTALL_DIR__}"
 CONFIG_FILE="${WIST_CRED_CONFIG_FILE:-__CONFIG_FILE__}"
 RESTART_CMD="${WIST_CRED_RESTART_CMD:-__RESTART_CMD__}"
 CA_CERT=""
+INSECURE=0
 
 say()  { printf '  %s\n' "$*"; }
 step() { printf '\n▶ %s\n' "$*"; }
@@ -63,7 +64,8 @@ usage() {
   --dir <dir>       材料与 cred.toml 的落点（默认：root → /etc/wist/<peer>；普通用户 → ./wist-cred/<peer>）
   --config <file>   只改 cred.toml 的文件名/位置（必须与材料同目录；换目录用 --dir）
   --restart <cmd>   落盘后执行的重启命令（例如 'gops run stop && gops run start'）
-  --cacert <pem>    校验签发方 TLS 的 CA（默认 -k，见下）
+  --cacert <pem>    校验签发方 TLS 的 CA（推荐；与 --insecure 互斥）
+  --insecure        显式跳过入口 TLS 校验（仅首次接入可用；注册后请核对指纹）
   --endpoint <url>  覆盖内嵌的登记地址（入口换了地址时用）
   --host <fqdn>     证书 SAN（默认本机 hostname -f）
   --roles <a,b>     本机能验的角色（逗号分隔）；之后对方只能从这些里选
@@ -78,14 +80,14 @@ usage() {
 加一行 `--credentials <cred.toml>` 指过来就行 —— 不需要改程序自己的配置。
 重复运行是安全的：已有私钥不覆盖，cred.toml 整份重写。
 
-关于 -k：入口的 TLS 证书通常是自签的（平台部署惯例，center 的安装脚本同样用
-curl -fsSLk）。所以这里不靠 TLS 校验收据的真伪，而是两条硬校验：
-  1. 返回的证书公钥必须与**本机私钥**匹配；
-  2. 证书里必须有 DNS:<peer_host> 的 SAN。
-中间人既换不了证书（私钥不在他手上），也换不了名字。
+关于 TLS：入口的 TLS 证书通常是自签的，因此 https 入口必须显式选择一种校验方式：
+  · `--cacert <pem>`：用入口 CA 校验证书（推荐，零跳过）；
+  · `--insecure`：明确跳过入口证书校验，**仅限首次接入**。注册后会返回入口证书
+    指纹 `cred_certificate_sha256`，请与入口证书核对。
+脚本不再静默默认 `-k`；既不给 `--cacert` 也不给 `--insecure` 会直接拒绝。
 
 通过管道执行时**必须带 `-s --`**：
-  curl -fsSLk '<url>' | bash -s -- --config /etc/x/app.toml
+  curl -fsSLk '<url>' | bash -s -- --insecure --config /etc/x/app.toml
 不加 `-s --` 的话，`--config` 会被 bash 自己吃掉（报 invalid option）——
 因为管道时 bash 读的是 stdin，参数只能走 `-s` 后的 `--`。
 USAGE
@@ -97,6 +99,7 @@ while [[ $# -gt 0 ]]; do
     --config)   [[ $# -ge 2 ]] || die "--config 需要一个值（例如：bash -s -- --config /etc/x/app.toml）"; CONFIG_FILE="$2"; shift 2 ;;
     --restart)  [[ $# -ge 2 ]] || die "--restart 需要一个值（例如：bash -s -- --restart 'systemctl restart x'）"; RESTART_CMD="$2"; shift 2 ;;
     --cacert)   [[ $# -ge 2 ]] || die "--cacert 需要一个值（PEM 路径）";    CA_CERT="$2"; shift 2 ;;
+    --insecure) INSECURE=1; shift ;;
     --endpoint) [[ $# -ge 2 ]] || die "--endpoint 需要一个值（登记地址）";  ENROLL_URL="$2"; shift 2 ;;
     --host)     [[ $# -ge 2 ]] || die "--host 需要一个值（证书 SAN）";      PEER_HOST="$2"; shift 2 ;;
     --roles)    [[ $# -ge 2 ]] || die "--roles 需要一个值（逗号分隔，如 admin,read）";     PEER_ROLES="$2"; shift 2 ;;
@@ -109,6 +112,23 @@ done
 step "检查前置条件"
 command -v openssl >/dev/null 2>&1 || die "需要 openssl"
 command -v curl >/dev/null 2>&1 || die "需要 curl"
+
+# ── TLS 模式必须在落任何材料之前定下来（https 不再默认 -k）─────────────────
+if [[ -n "$CA_CERT" && "$INSECURE" == "1" ]]; then
+  die "--cacert 与 --insecure 互斥，只能选一种 TLS 校验方式"
+fi
+case "$ENROLL_URL" in
+  https://*)
+    if [[ -z "$CA_CERT" && "$INSECURE" != "1" ]]; then
+      die "https 入口必须校验 TLS：请加 --cacert <cred 入口 CA>；\n  首次接入确实拿不到 CA 时，显式加 --insecure（注册后核对 cred_certificate_sha256）"
+    fi
+    if [[ -n "$CA_CERT" && ! -f "$CA_CERT" ]]; then
+      die "找不到 --cacert 指定的文件：$CA_CERT"
+    fi
+    ;;
+  http://*) ;;
+  *) die "ENROLL_URL 必须是 https:// 或 http:// 地址：${ENROLL_URL}" ;;
+esac
 
 # 不按“是不是 root”拦人：能不能装材料只看**目录写不写得进去**。
 # root 只是为了让默认的 /etc/wist/<peer> 可写；在栈目录下跑不必提权。
@@ -149,13 +169,23 @@ if [[ -f sys-prj.yml && -d identity ]]; then
         say "  私钥会被 git 看到；identity/ 才进 contract/备份"
       else
         SUGGESTED_DIR="$(suggest_identity_dir)"
-        die "这是部署栈：身份材料要落在 identity/ 下（现在指向 ${INSTALL_DIR}）
+        if [[ -n "$CA_CERT" ]]; then
+          die "这是部署栈：身份材料要落在 identity/ 下（现在指向 ${INSTALL_DIR}）
 
   直接重跑（券还没用掉，整条粘过去就行）：
-      curl -fsSLk '${ENROLL_URL}' | bash -s -- --dir ${SUGGESTED_DIR}
+      curl -fsSL --cacert '${CA_CERT}' '${ENROLL_URL}' | bash -s -- --cacert '${CA_CERT}' --dir ${SUGGESTED_DIR}
 
   该栈若规定了别的落点（例如 wist-center-stack 用 ./identity/center/cred），以它的 README 为准。
-  确实要放别处：WIST_CRED_ALLOW_UNSAFE_DIR=1 bash -s -- --dir ${INSTALL_DIR}"
+  确实要放别处：WIST_CRED_ALLOW_UNSAFE_DIR=1 bash -s -- --cacert '${CA_CERT}' --dir ${INSTALL_DIR}"
+        else
+          die "这是部署栈：身份材料要落在 identity/ 下（现在指向 ${INSTALL_DIR}）
+
+  直接重跑（券还没用掉，整条粘过去就行）：
+      curl -fsSLk '${ENROLL_URL}' | bash -s -- --insecure --dir ${SUGGESTED_DIR}
+
+  该栈若规定了别的落点（例如 wist-center-stack 用 ./identity/center/cred），以它的 README 为准。
+  确实要放别处：WIST_CRED_ALLOW_UNSAFE_DIR=1 bash -s -- --insecure --dir ${INSTALL_DIR}"
+        fi
       fi
       ;;
   esac
@@ -197,13 +227,31 @@ say "client-ca.pem ✓"
 
 # ── 签发方的授权签名公钥（公开材料）──────────────────────────────────────────
 # 验证方用它验每条授权记录的签名。没有它就只能“盲信”推过来的内容。
-ISSUER_PUB_HEX='__ISSUER_SIGNING_PUB__'
-if [[ -n "$ISSUER_PUB_HEX" ]]; then
-  printf '%s\n' "$ISSUER_PUB_HEX" >"$INSTALL_DIR/issuer-signing.pub"
+ISSUER_PUB_LINE='__ISSUER_SIGNING_PUB__'
+if [[ -n "$ISSUER_PUB_LINE" ]]; then
+  printf '%s\n' "$ISSUER_PUB_LINE" >"$INSTALL_DIR/issuer-signing.pub"
   chmod 0644 "$INSTALL_DIR/issuer-signing.pub"
   say "issuer-signing.pub ✓"
 else
   say "未配置签发方签名公钥（下游开了 require_signature 时会拒收）"
+fi
+
+# ── trust bundle 验签公钥（公开材料；P-384 行 `ecdsa-p384-sha384:<hex>`）────────
+TRUST_BUNDLE_PUB_LINE='__TRUST_BUNDLE_SIGNING_PUB__'
+if [[ -n "$TRUST_BUNDLE_PUB_LINE" ]]; then
+  printf '%s\n' "$TRUST_BUNDLE_PUB_LINE" >"$INSTALL_DIR/trust-bundle-signing.pub"
+  chmod 0644 "$INSTALL_DIR/trust-bundle-signing.pub"
+  say "trust-bundle-signing.pub ✓"
+else
+  say "未配置 trust bundle 验签公钥（分发信任根不会通过 trust bundle 更新）"
+fi
+
+# ── issuer root 公钥（公开材料；接入时 pin，用于验 keyset）───────────────────
+ISSUER_ROOT_PUB_LINE='__ISSUER_ROOT_PUB__'
+if [[ -n "$ISSUER_ROOT_PUB_LINE" ]]; then
+  printf '%s\n' "$ISSUER_ROOT_PUB_LINE" >"$INSTALL_DIR/issuer-root.pub"
+  chmod 0644 "$INSTALL_DIR/issuer-root.pub"
+  say "issuer-root.pub ✓"
 fi
 
 # ── 密钥对：本机生成，**已存在就不动**（换钥会打断已经生效的 mTLS）────────
@@ -216,29 +264,43 @@ if [[ -f "$KEY" ]]; then
 else
   prev_umask="$(umask)"
   umask 077
-  openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$KEY" 2>/dev/null \
-    || die "生成私钥失败"
+  openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-384 -out "$KEY" 2>/dev/null \
+    || die "生成私钥失败（需要支持 P-384 的 openssl）"
   umask "$prev_umask"
-  say "已生成私钥：${KEY}（0600，永不上送）"
+  say "已生成私钥：${KEY}（P-384，0600，永不上送）"
 fi
 chmod 0600 "$KEY"
 
 # ── CSR：只含公钥 ──────────────────────────────────────────────────────────
 step "生成 CSR"
-openssl req -new -key "$KEY" -subj "/CN=$PEER_HOST" -out "$CSR" 2>/dev/null \
-  || die "生成 CSR 失败"
+# P-384 密钥必须用 SHA-384 签 CSR：签发方会把 CSR 签名算法作为 SPKI 曲线标识。
+key_line="$(openssl pkey -in "$KEY" -text -noout 2>/dev/null | head -n 1 || true)"
+case "$key_line" in
+  *ED25519*)    csr_sha="" ;;
+  *"384 bit"*) csr_sha="-sha384" ;;
+  *)            csr_sha="-sha256" ;;
+esac
+if [[ -n "$csr_sha" ]]; then
+  openssl req -new "$csr_sha" -key "$KEY" -subj "/CN=$PEER_HOST" -out "$CSR" 2>/dev/null \
+    || die "生成 CSR 失败"
+else
+  openssl req -new -key "$KEY" -subj "/CN=$PEER_HOST" -out "$CSR" 2>/dev/null \
+    || die "生成 CSR 失败"
+fi
 chmod 0600 "$CSR"
 say "已生成 CSR（只含公钥；声明的 CN 会被签发方忽略）"
 
 # ── 登记：交 CSR，换自己的服务器证书 ───────────────────────────────────────
 step "向签发方登记"
 if [[ -n "$CA_CERT" ]]; then
-  [[ -f "$CA_CERT" ]] || die "找不到 --cacert 指定的文件：$CA_CERT"
   TLS_OPTS=(--cacert "$CA_CERT")
   say "TLS：用 --cacert $CA_CERT 校验"
-else
+elif [[ "$INSECURE" == "1" ]]; then
   TLS_OPTS=(-k)
-  say "TLS：-k（自签入口；真伪由下面的公钥/SAN 校验兜）"
+  say "TLS：显式 --insecure（跳过入口证书校验，仅限首次接入；注册后请核对 cred_certificate_sha256）"
+else
+  TLS_OPTS=()
+  say "TLS：明文 http（仅开发/内网联调）"
 fi
 
 tmp_body="$(mktemp)"
@@ -255,7 +317,7 @@ fi
 
 payload="{\"certificate_signing_request\":\"${csr_escaped}\",\"host\":\"${PEER_HOST}\",\"roles\":${roles_json}}"
 
-http_code="$(curl -sS "${TLS_OPTS[@]}" -X POST "$ENROLL_URL" \
+http_code="$(curl -sS ${TLS_OPTS[@]+"${TLS_OPTS[@]}"} -X POST "$ENROLL_URL" \
   -H 'accept: application/x-pem-file' \
   -H 'content-type: application/json' \
   --data-binary "$payload" \

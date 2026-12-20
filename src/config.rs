@@ -27,6 +27,7 @@ use orion_sec::sec::NoSecConv;
 use orion_sec::{SecFileFmt, load_sec_dict, load_secfile_by};
 use orion_variate::vars::{EnvChecker, EnvDict, EnvEvaluable, ValueType};
 use serde::Deserialize;
+use wist_auth::signing::SignatureAlgorithm;
 
 const SEC_FILE_ENV: &str = "WIST_CRED_SEC_FILE";
 const CONFIG_ENV: &str = "WIST_CRED_CONFIG";
@@ -41,6 +42,24 @@ pub struct Config {
     /// `None` = 不推送（P2 人工分发）。
     pub push: Option<PushConfig>,
     pub onboarding: OnboardingConfig,
+    pub trust: TrustConfig,
+}
+
+#[derive(Debug, Clone)]
+pub struct TrustConfig {
+    pub store_path: PathBuf,
+    pub expiry_warn_days: u64,
+    /// 长期方案开关：bundle 内嵌 root 签名的 `issuer_keys`（默认关，升级阶段再开）。
+    pub include_issuer_keys_in_bundle: bool,
+    /// trust bundle 签名钥（P-384 起步；独立于 credential 签名钥）。
+    pub signing_key: Option<BundleKeyConfig>,
+}
+
+#[derive(Debug, Clone)]
+pub struct BundleKeyConfig {
+    pub path: PathBuf,
+    pub alg: String,
+    pub kid: String,
 }
 
 #[derive(Debug, Clone)]
@@ -85,11 +104,27 @@ pub struct IssueConfig {
     /// 授权记录的签发私钥（Ed25519，PKCS#8）。`None` = 不签名（下游开了
     /// `require_signature` 时会拒收，所以生产必须配）。
     pub signing_key: Option<SigningKey>,
+    /// issuer keyset 目录（keyset 文件 + 动态生成的凭据钥）。`None` = keyset 未启用。
+    pub signing_dir: Option<PathBuf>,
+    /// keyset 签名用的 root 私钥（可多把，过渡期全部参与签名）。
+    pub issuer_roots: Vec<IssuerRootConfig>,
+    /// 自动 root 轮换周期（天）；0 = 关闭（仍可手动触发）。
+    pub issuer_root_rotate_days: u64,
+}
+
+/// keyset 签名 root：`kid` 只用于签名消息的域分离（验证方按 pinned root 公钥验）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IssuerRootConfig {
+    pub path: PathBuf,
+    pub alg: SignatureAlgorithm,
+    pub kid: String,
 }
 
 /// 授权记录的**签发钥**。私钥只在内存里，`Debug` 永远不打印内容。
 #[derive(Clone)]
 pub struct SigningKey {
+    alg: SignatureAlgorithm,
+    kid: String,
     pkcs8: Vec<u8>,
     public: Vec<u8>,
 }
@@ -97,6 +132,8 @@ pub struct SigningKey {
 impl std::fmt::Debug for SigningKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SigningKey")
+            .field("kid", &self.kid)
+            .field("alg", &self.alg.as_str())
             .field("public_hex", &self.public_hex())
             .field("private", &"<redacted>")
             .finish()
@@ -104,65 +141,128 @@ impl std::fmt::Debug for SigningKey {
 }
 
 impl SigningKey {
-    /// 读 PKCS#8 私钥（PEM 或 DER）。同时导出公钥，供接入包下发。
+    /// 读 PKCS#8 私钥（PEM 或 DER），自动识别 Ed25519 / ECDSA P-384，kid 固定 `legacy-1`。
     pub fn load(path: &std::path::Path) -> anyhow::Result<Self> {
-        #[cfg(unix)]
+        let der = read_private_key_der(path)?;
+        if let Ok(key) =
+            Self::from_pkcs8_with_alg(der.clone(), SignatureAlgorithm::Ed25519, "legacy-1")
         {
-            use std::os::unix::fs::PermissionsExt;
-            if let Ok(metadata) = std::fs::metadata(path) {
-                let mode = metadata.permissions().mode() & 0o777;
-                if mode & 0o077 != 0 {
-                    log::warn!(
-                        "issue.signing_key {} is accessible by group/others (mode {mode:o}); chmod 600",
-                        path.display()
-                    );
-                }
-            }
+            return Ok(key);
         }
-        let raw = std::fs::read(path)
-            .with_context(|| format!("read issue.signing_key {}", path.display()))?;
-        let der = if raw.starts_with(b"-----BEGIN") {
-            // 只做最小 PEM 包装剥离：Ed25519 私钥是单段 base64，无加密头。
-            let text = String::from_utf8(raw)
-                .with_context(|| format!("{} is not UTF-8 PEM", path.display()))?;
-            let mut base64 = String::new();
-            let mut inside = false;
-            for line in text.lines() {
-                let line = line.trim();
-                if line.starts_with("-----BEGIN") {
-                    inside = true;
-                    continue;
-                }
-                if line.starts_with("-----END") {
-                    break;
-                }
-                if inside {
-                    base64.push_str(line);
-                }
-            }
-            base64_decode(&base64)
-                .with_context(|| format!("decode PEM body of {}", path.display()))?
-        } else {
-            raw
-        };
-        Self::from_pkcs8(der)
+        Self::from_pkcs8_with_alg(der, SignatureAlgorithm::EcdsaP384Sha384, "legacy-1").map_err(
+            |err| {
+                anyhow::anyhow!(
+                    "unsupported signing key algorithm (expected Ed25519 or ECDSA P-384): {err}"
+                )
+            },
+        )
     }
 
-    /// 从 PKCS#8 DER 构造（也供测试用）。
+    /// 读 PKCS#8 私钥（PEM 或 DER）并指定算法与 kid。
+    pub fn load_with_alg(
+        path: &std::path::Path,
+        alg: SignatureAlgorithm,
+        kid: &str,
+    ) -> anyhow::Result<Self> {
+        let der = read_private_key_der(path)?;
+        Self::from_pkcs8_with_alg(der, alg, kid)
+    }
+
+    /// 从 PKCS#8 DER 构造（旧 API：Ed25519 `legacy-1`，也供测试用）。
     pub fn from_pkcs8(der: Vec<u8>) -> anyhow::Result<Self> {
-        let public = wist_auth::signing::public_key_from_pkcs8(&der)
-            .map_err(|err| anyhow::anyhow!("invalid issue.signing_key: {err}"))?;
-        Ok(Self { pkcs8: der, public })
+        Self::from_pkcs8_with_alg(der, SignatureAlgorithm::Ed25519, "legacy-1")
+    }
+
+    pub fn from_pkcs8_with_alg(
+        der: Vec<u8>,
+        alg: SignatureAlgorithm,
+        kid: &str,
+    ) -> anyhow::Result<Self> {
+        let public = wist_auth::signing::public_key_from_pkcs8_with_alg(alg, &der)
+            .map_err(|err| anyhow::anyhow!("invalid signing key: {err}"))?;
+        Ok(Self {
+            alg,
+            kid: kid.to_string(),
+            pkcs8: der,
+            public,
+        })
+    }
+
+    pub fn alg(&self) -> SignatureAlgorithm {
+        self.alg
+    }
+
+    pub fn kid(&self) -> &str {
+        &self.kid
     }
 
     /// 对一条授权记录签名（小写 hex）。
     pub fn sign(&self, entry: &wist_auth::credential::CredentialEntry) -> anyhow::Result<String> {
-        wist_auth::signing::sign(entry, &self.pkcs8).map_err(|err| anyhow::anyhow!(err))
+        wist_auth::signing::sign_entry(entry, self.alg, &self.pkcs8)
+            .map_err(|err| anyhow::anyhow!(err))
     }
 
-    /// 裸公钥的 hex（32 字节），写进接入包给验证方。
+    /// 裸公钥的 hex（Ed25519 32 字节；P-384 97 字节未压缩点）。
     pub fn public_hex(&self) -> String {
         wist_auth::signing::encode_hex(&self.public)
+    }
+
+    pub fn public_bytes(&self) -> &[u8] {
+        &self.public
+    }
+
+    pub fn pkcs8(&self) -> &[u8] {
+        &self.pkcs8
+    }
+
+    /// 公钥行：Ed25519 保持旧裸 hex；其它算法带 `alg:` 前缀。
+    pub fn public_line(&self) -> String {
+        if self.alg == SignatureAlgorithm::Ed25519 {
+            self.public_hex()
+        } else {
+            format!("{}:{}", self.alg.as_str(), self.public_hex())
+        }
+    }
+}
+
+fn read_private_key_der(path: &std::path::Path) -> anyhow::Result<Vec<u8>> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(metadata) = std::fs::metadata(path) {
+            let mode = metadata.permissions().mode() & 0o777;
+            if mode & 0o077 != 0 {
+                log::warn!(
+                    "signing key {} is accessible by group/others (mode {mode:o}); chmod 600",
+                    path.display()
+                );
+            }
+        }
+    }
+    let raw =
+        std::fs::read(path).with_context(|| format!("read signing key {}", path.display()))?;
+    if raw.starts_with(b"-----BEGIN") {
+        // 只做最小 PEM 包装剥离：私钥是单段 base64，无加密头。
+        let text = String::from_utf8(raw)
+            .with_context(|| format!("{} is not UTF-8 PEM", path.display()))?;
+        let mut base64 = String::new();
+        let mut inside = false;
+        for line in text.lines() {
+            let line = line.trim();
+            if line.starts_with("-----BEGIN") {
+                inside = true;
+                continue;
+            }
+            if line.starts_with("-----END") {
+                break;
+            }
+            if inside {
+                base64.push_str(line);
+            }
+        }
+        base64_decode(&base64).with_context(|| format!("decode PEM body of {}", path.display()))
+    } else {
+        Ok(raw)
     }
 }
 
@@ -329,6 +429,49 @@ struct RawConfig {
     push: Option<RawPush>,
     #[serde(default)]
     onboarding: RawOnboarding,
+    #[serde(default)]
+    trust: RawTrust,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawTrust {
+    #[serde(default = "default_trust_store_path")]
+    store_path: PathBuf,
+    #[serde(default = "default_expiry_warn_days")]
+    expiry_warn_days: u64,
+    #[serde(default)]
+    include_issuer_keys_in_bundle: bool,
+}
+
+impl Default for RawTrust {
+    fn default() -> Self {
+        Self {
+            store_path: default_trust_store_path(),
+            expiry_warn_days: default_expiry_warn_days(),
+            include_issuer_keys_in_bundle: false,
+        }
+    }
+}
+
+fn default_trust_store_path() -> PathBuf {
+    PathBuf::from("state/trust-anchors.json")
+}
+
+fn default_expiry_warn_days() -> u64 {
+    30
+}
+
+fn default_bundle_signing_alg() -> String {
+    "ecdsa-p384-sha384".to_string()
+}
+
+fn default_bundle_signing_kid() -> String {
+    "trust-bundle-1".to_string()
+}
+
+fn default_issuer_root_alg() -> String {
+    "ecdsa-p384-sha384".to_string()
 }
 
 #[derive(Debug, Deserialize)]
@@ -397,6 +540,24 @@ struct RawIssue {
     /// 授权记录的签发私钥（Ed25519，PKCS#8 / PEM）。
     #[serde(default)]
     signing_key: Option<PathBuf>,
+    /// issuer keyset 目录（keyset 文件 + 动态生成的凭据钥）。
+    #[serde(default)]
+    signing_dir: Option<PathBuf>,
+    /// keyset 签名 root 私钥（PKCS#8 / PEM）；配了才启用 keyset 管理（首次 bootstrap）。
+    #[serde(default)]
+    issuer_root_key: Option<PathBuf>,
+    #[serde(default = "default_issuer_root_alg")]
+    issuer_root_alg: String,
+    /// 自动 root 轮换周期（天）；0 = 关闭（仍可手动触发）。
+    #[serde(default)]
+    issuer_root_rotate_days: u64,
+    /// trust bundle 签名钥（P-384 PKCS#8 / PEM）；未配 = 不能生成/下发 bundle。
+    #[serde(default)]
+    trust_bundle_signing_key: Option<PathBuf>,
+    #[serde(default = "default_bundle_signing_alg")]
+    trust_bundle_signing_alg: String,
+    #[serde(default = "default_bundle_signing_kid")]
+    trust_bundle_signing_kid: String,
 }
 
 impl Default for RawIssue {
@@ -407,6 +568,13 @@ impl Default for RawIssue {
             break_glass_max_ttl_seconds: default_break_glass_ttl(),
             overlap_seconds: default_overlap(),
             signing_key: None,
+            signing_dir: None,
+            issuer_root_key: None,
+            issuer_root_alg: default_issuer_root_alg(),
+            issuer_root_rotate_days: 0,
+            trust_bundle_signing_key: None,
+            trust_bundle_signing_alg: default_bundle_signing_alg(),
+            trust_bundle_signing_kid: default_bundle_signing_kid(),
         }
     }
 }
@@ -647,6 +815,54 @@ impl RawConfig {
             Some(path) => Some(SigningKey::load(&path_of(path)?)?),
             None => None,
         };
+        let signing_dir = match self.issue.signing_dir.as_ref() {
+            Some(path) => {
+                let expanded = expand(env, &path.to_string_lossy())?;
+                if expanded.trim().is_empty() {
+                    None
+                } else {
+                    Some(PathBuf::from(expanded))
+                }
+            }
+            None => None,
+        };
+        let issuer_root_key = match self.issue.issuer_root_key.as_ref() {
+            Some(path) => Some(path_of(path)?),
+            None => None,
+        };
+        let issuer_root_alg_text = expand(env, &self.issue.issuer_root_alg)?;
+        let issuer_root_alg = SignatureAlgorithm::parse(&issuer_root_alg_text)
+            .map_err(|err| anyhow::anyhow!("issue.issuer_root_alg: {err}"))?;
+        let issuer_roots: Vec<IssuerRootConfig> = issuer_root_key
+            .into_iter()
+            .map(|path| IssuerRootConfig {
+                path,
+                alg: issuer_root_alg,
+                kid: "root-1".to_string(),
+            })
+            .collect();
+        if !issuer_roots.is_empty() && signing_dir.is_none() {
+            bail!("issue.issuer_root_key requires issue.signing_dir (keyset directory)");
+        }
+        let trust_store = expand(env, &self.trust.store_path.to_string_lossy())?;
+        if trust_store.trim().is_empty() {
+            bail!("trust.store_path must not be empty");
+        }
+        let bundle_alg = expand(env, &self.issue.trust_bundle_signing_alg)?;
+        wist_auth::signing::SignatureAlgorithm::parse(&bundle_alg)
+            .map_err(|err| anyhow::anyhow!("issue.trust_bundle_signing_alg: {err}"))?;
+        let bundle_kid = expand(env, &self.issue.trust_bundle_signing_kid)?;
+        if bundle_kid.trim().is_empty() {
+            bail!("issue.trust_bundle_signing_kid must not be empty");
+        }
+        let bundle_signing = match self.issue.trust_bundle_signing_key.as_ref() {
+            Some(path) => Some(BundleKeyConfig {
+                path: path_of(path)?,
+                alg: bundle_alg,
+                kid: bundle_kid,
+            }),
+            None => None,
+        };
 
         let push = match self.push {
             Some(raw) => {
@@ -737,6 +953,9 @@ impl RawConfig {
                 break_glass_max_ttl_seconds: self.issue.break_glass_max_ttl_seconds,
                 overlap_seconds: self.issue.overlap_seconds,
                 signing_key,
+                signing_dir,
+                issuer_roots,
+                issuer_root_rotate_days: self.issue.issuer_root_rotate_days,
             },
             push,
             onboarding: OnboardingConfig {
@@ -749,6 +968,12 @@ impl RawConfig {
                 peer_cert_ttl_seconds: self.onboarding.peer_cert_ttl_seconds,
                 heartbeat_seconds: self.onboarding.heartbeat_seconds,
                 peer_dirs,
+            },
+            trust: TrustConfig {
+                store_path: PathBuf::from(trust_store),
+                expiry_warn_days: self.trust.expiry_warn_days,
+                include_issuer_keys_in_bundle: self.trust.include_issuer_keys_in_bundle,
+                signing_key: bundle_signing,
             },
         })
     }
@@ -1050,6 +1275,49 @@ mod tests {
         let text = format!("{MINIMAL}\n[onboarding]\nscript_ttl_seconds = 7200\n");
         let err = parse(&text).expect_err("long-lived ticket must be rejected");
         assert!(err.to_string().contains("3600"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn issuer_root_rotate_days_defaults_off_and_parses_bootstrap_root() {
+        let default = parse(MINIMAL).expect("default config");
+        assert_eq!(default.issue.issuer_root_rotate_days, 0);
+        assert!(default.issue.issuer_roots.is_empty());
+
+        let dir = tempdir::TempDirGuard::new();
+        let signing_dir = dir.path.join("signing");
+        let text = format!(
+            "{MINIMAL}\n[issue]\nsigning_dir = {:?}\nissuer_root_key = \"/r0.key\"\nissuer_root_alg = \"ecdsa-p384-sha384\"\nissuer_root_rotate_days = 90\n",
+            signing_dir.to_string_lossy()
+        );
+        let config = parse(&text).expect("single bootstrap root");
+        assert_eq!(config.issue.issuer_root_rotate_days, 90);
+        assert_eq!(config.issue.issuer_roots.len(), 1);
+        assert_eq!(config.issue.issuer_roots[0].kid, "root-1");
+        assert_eq!(
+            config.issue.issuer_roots[0].alg,
+            SignatureAlgorithm::EcdsaP384Sha384
+        );
+    }
+
+    #[test]
+    fn signing_key_load_auto_detects_ed25519_and_p384() {
+        let dir = tempdir::TempDirGuard::new();
+        let ed_path = dir.path.join("ed.key");
+        let (ed_pkcs8, _) =
+            wist_auth::signing::generate_signing_key(SignatureAlgorithm::Ed25519).unwrap();
+        std::fs::write(&ed_path, ed_pkcs8).unwrap();
+        assert_eq!(
+            SigningKey::load(&ed_path).expect("load ed").alg(),
+            SignatureAlgorithm::Ed25519
+        );
+
+        let p384_path = dir.path.join("p384.key");
+        let (p384_pkcs8, _) =
+            wist_auth::signing::generate_signing_key(SignatureAlgorithm::EcdsaP384Sha384).unwrap();
+        std::fs::write(&p384_path, p384_pkcs8).unwrap();
+        let key = SigningKey::load(&p384_path).expect("load p384");
+        assert_eq!(key.alg(), SignatureAlgorithm::EcdsaP384Sha384);
+        assert!(key.public_line().starts_with("ecdsa-p384-sha384:"));
     }
 
     #[test]

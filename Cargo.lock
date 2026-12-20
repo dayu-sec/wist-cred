@@ -2716,17 +2716,6 @@ dependencies = [
 [[package]]
 name = "wist-auth"
 version = "0.3.0"
-dependencies = [
- "http",
- "ring",
- "serde",
- "serde_json",
- "sha2",
-]
-
-[[package]]
-name = "wist-auth"
-version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "69420ddd0ef2d69c7f96b9fb469fbc9bcca0176c02e102dd87d391a139f3406f"
 dependencies = [
@@ -2738,11 +2727,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "wist-auth"
+version = "0.4.0"
+dependencies = [
+ "chrono",
+ "http",
+ "pem",
+ "ring",
+ "serde",
+ "serde_json",
+ "sha2",
+ "x509-parser",
+]
+
+[[package]]
 name = "wist-cred"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "anyhow",
  "axum",
+ "chrono",
  "env_logger",
  "getrandom 0.3.4",
  "http-body-util",
@@ -2753,13 +2757,15 @@ dependencies = [
  "rcgen",
  "reqwest",
  "ring",
+ "rustls",
  "serde",
  "serde_json",
  "sha2",
  "tokio",
+ "tokio-rustls",
  "toml",
  "tower",
- "wist-auth 0.3.0",
+ "wist-auth 0.4.0",
  "wist-cred-peer",
  "wist-pki",
  "wist-shared",
@@ -2781,7 +2787,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tower",
- "wist-auth 0.3.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "wist-auth 0.3.0",
  "wist-pki",
 ]
 

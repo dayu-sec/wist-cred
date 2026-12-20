@@ -17,7 +17,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use wist_cred::api::{self, AppState};
 use wist_cred::config::{
-    AuthMode, Config, IssueConfig, OnboardingConfig, ServerConfig, StorageConfig,
+    AuthMode, Config, IssueConfig, OnboardingConfig, ServerConfig, StorageConfig, TrustConfig,
 };
 use wist_cred::onboarding::TicketStore;
 use wist_cred::peers::{NewPeer, PeerRegistry};
@@ -82,6 +82,9 @@ async fn start_with(tag: &str, with_endpoint: bool) -> Harness {
             overlap_seconds: 300,
             // 不配签发钥：顺便覆盖“没公钥就不写 require_signature”的分支。
             signing_key: None,
+            signing_dir: None,
+            issuer_roots: Vec::new(),
+            issuer_root_rotate_days: 0,
         },
         push: None,
         onboarding: OnboardingConfig {
@@ -94,6 +97,12 @@ async fn start_with(tag: &str, with_endpoint: bool) -> Harness {
             client_ca: Some(ca_cert),
             peer_cert_ttl_seconds: 7_776_000,
             heartbeat_seconds: 0,
+        },
+        trust: TrustConfig {
+            store_path: dir.join("trust-anchors.json"),
+            expiry_warn_days: 30,
+            include_issuer_keys_in_bundle: false,
+            signing_key: None,
         },
     };
 
@@ -121,6 +130,23 @@ async fn start_with(tag: &str, with_endpoint: bool) -> Harness {
         // 地址是建的时候必填的；"没有地址"只能是一个**显式撤销**后的状态。
         peers.set_endpoint("wist-center", None).expect("clear");
     }
+    // 配上 P-384 trust-bundle 签名钥，让 join.sh 能下发 trust-bundle-signing.pub。
+    let (pkcs8, _public) = wist_auth::signing::generate_signing_key(
+        wist_auth::signing::SignatureAlgorithm::EcdsaP384Sha384,
+    )
+    .expect("generate P-384 key");
+    let trust_key_path = dir.join("trust-bundle.key");
+    std::fs::write(&trust_key_path, pkcs8).expect("write trust key");
+    let trust_key = wist_cred::trust::BundleSigningKey::load(&wist_cred::config::BundleKeyConfig {
+        path: trust_key_path,
+        alg: "ecdsa-p384-sha384".to_string(),
+        kid: "trust-bundle-1".to_string(),
+    })
+    .expect("load trust key");
+    let trust = Arc::new(
+        wist_cred::trust::TrustService::open(config.trust.store_path.clone(), Some(trust_key), 30)
+            .expect("open trust service"),
+    );
     let state = AppState {
         config: Arc::new(config),
         store: Arc::new(Store::open(dir.join("credentials.db")).expect("store")),
@@ -128,6 +154,8 @@ async fn start_with(tag: &str, with_endpoint: bool) -> Harness {
         boarding: boarding.clone(),
         signer: Some(Arc::new(authority)),
         peers: peers.clone(),
+        trust: Some(trust),
+        issuer_keys: None,
     };
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -270,6 +298,12 @@ async fn happy_path_writes_materials_and_cred_toml() {
             "{name} 没落盘；输出：\n{text}"
         );
     }
+    let trust_pub = std::fs::read_to_string(material_dir.join("trust-bundle-signing.pub"))
+        .expect("trust-bundle-signing.pub must be written by join.sh");
+    assert!(
+        trust_pub.starts_with("ecdsa-p384-sha384:"),
+        "trust bundle public key must use the dual-format line: {trust_pub}"
+    );
 
     let cred_toml = std::fs::read_to_string(material_dir.join("cred.toml")).expect("cred.toml");
     assert!(cred_toml.contains("[identity]"), "{cred_toml}");
@@ -296,6 +330,34 @@ async fn happy_path_writes_materials_and_cred_toml() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn https_without_cacert_or_insecure_is_refused_before_writing() {
+    let harness = start("tls-mode").await;
+    let script = harness.fetch_script(&harness.dir.join("join.sh"));
+    // 把嵌入的登记地址改成 https（脚本只检查 TLS 模式，随即拒绝，不会发起请求）。
+    let text = std::fs::read_to_string(&script).expect("read join.sh");
+    assert!(text.contains("ENROLL_URL='http://"), "{text}");
+    let patched = text.replace("ENROLL_URL='http://", "ENROLL_URL='https://");
+    std::fs::write(&script, patched).expect("write patched join.sh");
+
+    let material = harness.dir.join("tls-materials");
+    let out = Harness::run_script(
+        &harness.dir,
+        &script,
+        &["--dir", material.to_str().unwrap()],
+    );
+    let text = stdout_of(&out);
+    assert!(
+        !out.status.success(),
+        "https 不带 TLS 参数必须拒绝：\n{text}"
+    );
+    assert!(
+        text.contains("--insecure") && text.contains("--cacert"),
+        "{text}"
+    );
+    assert!(!material.exists(), "拒绝时不该创建材料目录：\n{text}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stack_root_refuses_outside_identity_and_keeps_the_ticket() {
     let harness = start("stack").await;
     let script = harness.fetch_script(&harness.dir.join("join.sh"));
@@ -309,9 +371,10 @@ async fn stack_root_refuses_outside_identity_and_keeps_the_ticket() {
     let text = stdout_of(&out);
     assert!(!out.status.success(), "栈里不带 --dir 必须失败：\n{text}");
     assert!(text.contains("身份材料要落在 identity/ 下"), "{text}");
-    // 管道进来的调用者没法“加个参数再跑”：报错必须自带完整命令。
+    // 管道进来的调用者没法“加个参数再跑”：报错必须自带完整命令，
+    // 且重跑命令带上显式的 TLS 选择（不再静默 -k）。
     assert!(
-        text.contains("curl -fsSLk '") && text.contains("| bash -s -- --dir"),
+        text.contains("curl -fsSLk '") && text.contains("| bash -s -- --insecure --dir"),
         "没给出可直接重跑的完整命令：\n{text}"
     );
     assert!(

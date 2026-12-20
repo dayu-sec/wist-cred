@@ -1,6 +1,6 @@
 [package]
 name = "wist-cred"
-version = "0.9.0" #@gxl:set(version)
+version = "0.10.0" #@gxl:set(version)
 edition = "2024"
 license = "Apache-2.0"
 authors = ["wist Dev Team"]
@@ -14,6 +14,7 @@ env_logger = "0.11"
 log = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+chrono = "0.4"
 # 凭据摘要：只存 sha256，明文从不落盘。
 sha2 = "0.10"
 # 凭据明文的高熵随机源。
@@ -40,7 +41,7 @@ orion-variate = "0.14"
 # 多 crate 联调口径与 dev-dependency 一致：用**本地 path**（仓组同级摆放），
 # 不在 runtime 引入一份 registry 副本 —— 否则两处版本一漂，“验的人”和“签的人”就会说两套话。
 # 镜像由 release 用**预编译二进制**打（docker/Dockerfile），不依赖这份 path。
-wist-auth = { path = "../wist-auth", default-features = false, features = ["credential", "signing"] }
+wist-auth = { path = "../wist-auth", default-features = false, features = ["credential", "signing", "trust-bundle"] }
 
 [dev-dependencies]
 http-body-util = "0.1"
@@ -48,6 +49,9 @@ http-body-util = "0.1"
 ring = "0.17"
 # 测试里要造真的 CSR（与 gwlinkd 同一套：私钥不上送，只交公钥）。
 rcgen = { version = "0.13", features = ["pem"] }
+# 集成测试的 mock peer TLS 服务端（信令与运行期同一套 rustls）。
+tokio-rustls = "0.26"
+rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
 tower = { version = "0.5", features = ["util"] }
 # 验证侧的真实实作（闭环测试要拿它验，不是一个 mock）。
 # 同一个 path：features 相加不冲突（runtime 不带 credential，测试才带）。

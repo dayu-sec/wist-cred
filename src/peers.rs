@@ -156,6 +156,31 @@ struct FileData {
     removed: Vec<String>,
 }
 
+/// trust bundle / issuer keyset 推送状态（只活在内存里）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TrustPushStatus {
+    pub supported: Option<bool>,
+    /// peer `/healthz` 是否声明支持 bundle 内嵌 `issuer_keys`（升级阶段用）。
+    pub bundle_issuer_keys: Option<bool>,
+    /// peer `/healthz` 是否声明支持自动 root 轮换（可采纳 keyset 的 roots 元数据）。
+    pub root_rotation: Option<bool>,
+    pub last_applied_revision: Option<u64>,
+    pub last_error: Option<String>,
+    pub last_attempt_at: Option<i64>,
+    pub last_attempt_revision: Option<u64>,
+    pub issuer_keys_generation: Option<u64>,
+    pub supported_algs: Vec<String>,
+    pub issuer_keys_error: Option<String>,
+    pub issuer_keys_last_attempt_generation: Option<u64>,
+    pub issuer_keys_last_attempt_at: Option<i64>,
+    /// 对该 peer 返回 404 时的 target URL：同一 endpoint 下不再重试。
+    #[serde(skip)]
+    pub unsupported_endpoint: Option<String>,
+    /// 对 issuer-keys 端点返回 404 的 suppression（与 trust bundle 独立）。
+    #[serde(skip)]
+    pub issuer_keys_unsupported_endpoint: Option<String>,
+}
+
 /// 注册表。读多写少；探测每 N 秒刷一次健康状态。
 pub struct PeerRegistry {
     path: PathBuf,
@@ -165,6 +190,7 @@ pub struct PeerRegistry {
 struct State {
     peers: BTreeMap<String, Peer>,
     health: BTreeMap<String, Health>,
+    trust: BTreeMap<String, TrustPushStatus>,
     /// 墓碑：删掉的名字，`import_dir` 跳过它们（见 `FileData::removed`）。
     removed: BTreeSet<String>,
     revision: u64,
@@ -213,6 +239,7 @@ impl PeerRegistry {
             state: Mutex::new(State {
                 peers,
                 health: BTreeMap::new(),
+                trust: BTreeMap::new(),
                 removed: data.removed.into_iter().collect(),
                 revision: data.revision,
             }),
@@ -369,6 +396,16 @@ impl PeerRegistry {
 
     pub fn set_health(&self, name: &str, health: Health) {
         self.lock().health.insert(name.to_string(), health);
+    }
+
+    pub fn trust_push(&self, name: &str) -> TrustPushStatus {
+        self.lock().trust.get(name).cloned().unwrap_or_default()
+    }
+
+    pub fn update_trust_push(&self, name: &str, update: impl FnOnce(&mut TrustPushStatus)) {
+        let mut state = self.lock();
+        let status = state.trust.entry(name.to_string()).or_default();
+        update(status);
     }
 
     /// 新建一个认证系统。
@@ -540,6 +577,7 @@ impl PeerRegistry {
         let revision = state.revision;
         let was_removed = state.removed.insert(name.to_string());
         state.health.remove(name);
+        state.trust.remove(name);
         state.revision += 1;
         let snapshot = snapshot(&state);
         if let Err(error) = write(&self.path, &snapshot) {

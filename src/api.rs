@@ -36,9 +36,9 @@
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use axum::extract::{ConnectInfo, Path as AxumPath, State};
+use axum::extract::{ConnectInfo, Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -46,11 +46,21 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use wist_auth::signing::SignatureAlgorithm;
+use wist_auth::trust_bundle::{
+    AnchorKind, AnchorSource, KeyPurpose, KeyStatus, certificate_dns_names, inspect_bundle_pem,
+    timestamp_expired,
+};
 
 use crate::config::{AuthMode, Config};
 use crate::error::ApiError;
+use crate::issuer_keys::{IssuerKeyService, KeyError};
+use crate::issuer_root_rotation::{RootRotationError, has_endpoint, rotate_root};
 use crate::peers::{Health, NewPeer, Peer, PeerError, PeerRegistry};
 use crate::store::{CredentialRecord, Store};
+use crate::trust::{
+    AnchorInput, AnchorMutation, BundleSigningKey, TrustError, TrustService, anchor_view,
+};
 
 const TOKEN_PREFIX: &str = "wcr_";
 
@@ -75,6 +85,10 @@ pub struct AppState {
     pub signer: Option<Arc<wist_pki::CertificateAuthority>>,
     /// 认证系统注册表（`state/peers.json`，运行期可变）。
     pub peers: Arc<PeerRegistry>,
+    /// 信任锚 + trust bundle；启动时未配签名钥/存储仍可运行锚 API。
+    pub trust: Option<Arc<TrustService>>,
+    /// issuer keyset（配了 root key + signing_dir 时存在）。
+    pub issuer_keys: Option<Arc<IssuerKeyService>>,
 }
 
 pub fn router(state: AppState) -> Router {
@@ -109,6 +123,43 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/peers/{name}", delete(delete_peer))
         .route("/api/v1/peers/{name}/endpoint", post(set_peer_endpoint))
         .route(
+            "/api/v1/trust-anchors",
+            get(list_trust_anchors).post(create_trust_anchor),
+        )
+        .route(
+            "/api/v1/trust-anchors/{id}",
+            get(get_trust_anchor)
+                .put(replace_trust_anchor)
+                .delete(delete_trust_anchor),
+        )
+        .route(
+            "/api/v1/trust-anchors/{id}/enable",
+            post(enable_trust_anchor),
+        )
+        .route(
+            "/api/v1/trust-anchors/{id}/disable",
+            post(disable_trust_anchor),
+        )
+        .route("/api/v1/trust-bundle", get(get_trust_bundle))
+        .route(
+            "/api/v1/trust-bundle/settings",
+            get(get_trust_bundle_settings).put(put_trust_bundle_settings),
+        )
+        .route(
+            "/api/v1/issuer-keys",
+            get(list_issuer_keys).post(create_issuer_key),
+        )
+        .route(
+            "/api/v1/issuer-keys/{kid}/activate",
+            post(activate_issuer_key),
+        )
+        .route(
+            "/api/v1/issuer-keys/rotate-trust-bundle",
+            post(rotate_trust_bundle_key),
+        )
+        .route("/api/v1/issuer-keys/rotate-root", post(rotate_issuer_root))
+        .route("/api/v1/issuer-keys/{kid}/retire", post(retire_issuer_key))
+        .route(
             "/api/v1/onboarding/peers",
             get(list_peers).post(create_peer),
         )
@@ -123,6 +174,11 @@ pub fn router(state: AppState) -> Router {
         .route("/enroll/{token}/join.sh", get(fetch_script))
         // 自注册（`cred-peer` 初始化）所需的公开材料：与 `join.sh` 同权（券授权、不消耗）。
         .route("/enroll/{token}/bundle", get(enroll_bundle))
+        // 服务侧上报自己的证书/CA（券授权、不消耗；一律落候选 enabled=false）。
+        .route(
+            "/enroll/{token}/trust-anchors",
+            post(report_enroll_trust_anchor),
+        )
         // 只读的登记事实：接入前确认 cred 侧的收数地址 / 角色 / 证书名，不烧券。
         .route("/enroll/{token}/peer", get(enroll_peer_info))
         .route("/enroll/{token}/certificate", post(enroll_peer))
@@ -179,9 +235,24 @@ async fn landing() -> impl IntoResponse {
             "POST /api/v1/peers/{name}/endpoint",
             "DELETE /api/v1/peers/{name}",
             "POST /api/v1/peers/{name}/enrollment-tickets",
+            "GET  /api/v1/trust-anchors",
+            "POST /api/v1/trust-anchors",
+            "GET  /api/v1/trust-anchors/{id}",
+            "PUT  /api/v1/trust-anchors/{id}",
+            "DELETE /api/v1/trust-anchors/{id}",
+            "POST /api/v1/trust-anchors/{id}/enable",
+            "POST /api/v1/trust-anchors/{id}/disable",
+            "GET  /api/v1/trust-bundle",
+            "GET  /api/v1/issuer-keys",
+            "POST /api/v1/issuer-keys",
+            "POST /api/v1/issuer-keys/{kid}/activate",
+            "POST /api/v1/issuer-keys/rotate-trust-bundle",
+            "POST /api/v1/issuer-keys/rotate-root",
+            "POST /api/v1/issuer-keys/{kid}/retire",
             "GET  /enroll/{token}/join.sh",
             "GET  /enroll/{token}/peer",
             "GET  /enroll/{token}/bundle",
+            "POST /enroll/{token}/trust-anchors",
             "POST /enroll/{token}/certificate",
         ],
         "auth": "requests under /api/v1 need `Authorization: Bearer <password>` in token mode \
@@ -219,7 +290,13 @@ async fn list_peers(
         .peers
         .list()
         .iter()
-        .map(|item| peer_view(item, &state.peers.health(&item.name)))
+        .map(|item| {
+            peer_view(
+                item,
+                &state.peers.health(&item.name),
+                &state.peers.trust_push(&item.name),
+            )
+        })
         .collect();
     Json(json!({
         "peers": peers,
@@ -232,7 +309,7 @@ async fn list_peers(
     .into_response()
 }
 
-fn peer_view(peer: &Peer, health: &Health) -> Value {
+fn peer_view(peer: &Peer, health: &Health, trust_push: &crate::peers::TrustPushStatus) -> Value {
     let (state, last_seen_at, latency_ms, last_error) = match health {
         // 不是“还没探过”，而是**永远探不到**：没有地址就没法探、也没法推。
         // 必须说成一条可处理的错误 —— 否则它会安静地停在“未探测”，
@@ -266,6 +343,19 @@ fn peer_view(peer: &Peer, health: &Health) -> Value {
         "last_seen_at": last_seen_at,
         "latency_ms": latency_ms,
         "last_error": last_error,
+        "trust_bundle": {
+            "supported": trust_push.supported,
+            "bundle_issuer_keys": trust_push.bundle_issuer_keys,
+            "last_applied_revision": trust_push.last_applied_revision,
+            "last_error": trust_push.last_error,
+            "last_attempt_at": trust_push.last_attempt_at,
+        },
+        "issuer_keys": {
+            "generation": trust_push.issuer_keys_generation,
+            "supported_algs": trust_push.supported_algs,
+            "root_rotation": trust_push.root_rotation,
+            "last_error": trust_push.issuer_keys_error,
+        },
     })
 }
 
@@ -329,7 +419,11 @@ async fn create_peer(
                 StatusCode::CREATED,
                 // 建完就按注册表算一次状态：没给地址的新 peer 应立刻显示 no_endpoint，
                 // 而不是先报告一个乐观的 unknown。
-                Json(peer_view(&created, &state.peers.health(&created.name))),
+                Json(peer_view(
+                    &created,
+                    &state.peers.health(&created.name),
+                    &state.peers.trust_push(&created.name),
+                )),
             )
                 .into_response()
         }
@@ -381,7 +475,12 @@ async fn set_peer_endpoint(
                 updated.name,
                 updated.endpoint
             );
-            Json(peer_view(&updated, &state.peers.health(&updated.name))).into_response()
+            Json(peer_view(
+                &updated,
+                &state.peers.health(&updated.name),
+                &state.peers.trust_push(&updated.name),
+            ))
+            .into_response()
         }
         Err(PeerError::BadRequest(message)) => {
             err(StatusCode::BAD_REQUEST, "invalid_peer", message)
@@ -437,6 +536,1212 @@ async fn delete_peer(
             )
         }
         Err(other) => err(StatusCode::BAD_REQUEST, "invalid_peer", other.to_string()),
+    }
+}
+
+// ── 信任锚与 trust bundle ────────────────────────────────────────────────
+
+const MAX_REASON_CHARS: usize = 200;
+
+fn default_enabled() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AnchorRequest {
+    /// POST 必填；PUT 可省（以路径 id 为准）。
+    #[serde(default)]
+    id: String,
+    kind: AnchorKind,
+    service: String,
+    #[serde(default)]
+    hosts: Vec<String>,
+    pem: String,
+    #[serde(default = "default_enabled")]
+    enabled: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct AnchorQuery {
+    #[serde(default)]
+    include_pem: Option<bool>,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ReasonQuery {
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BundleQuery {
+    #[serde(default)]
+    service: Option<String>,
+    #[serde(default)]
+    format: Option<String>,
+}
+
+fn reason_from(value: Option<String>) -> Result<String, Response> {
+    let reason = value.unwrap_or_default().trim().to_string();
+    if reason.chars().count() > MAX_REASON_CHARS {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "invalid_reason",
+            format!("reason must be at most {MAX_REASON_CHARS} characters"),
+        ));
+    }
+    Ok(reason)
+}
+
+/// trust bundle 签名钥未配置 / 信任锚服务未启用：**配置问题**，重试不会变好。
+fn trust_unavailable() -> Response {
+    ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "trust_bundle_signing_unavailable",
+        "trust bundle signing key is not configured; set [issue] trust_bundle_signing_key",
+    )
+    .with_retryable(false)
+    .into_response()
+}
+
+fn trust_error_response(error: TrustError, anchor_id: Option<&str>) -> Response {
+    let status = StatusCode::from_u16(error.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let mut api = ApiError::new(status, error.code(), error.to_string());
+    if let Some(id) = anchor_id {
+        api = api.with_field("id", id);
+    }
+    match &error {
+        TrustError::PrivateKeyRejected => {
+            api = api.with_field(
+                "hint",
+                "only certificate PEM is accepted; export it with `openssl x509 -in server.crt -out pub.pem`",
+            );
+        }
+        TrustError::Conflict(_) => {
+            api = api.with_field(
+                "hint",
+                "use PUT /api/v1/trust-anchors/{id} to explicitly replace an anchor",
+            );
+        }
+        TrustError::SigningUnavailable | TrustError::Store(_) => {
+            api = api.with_retryable(false);
+        }
+        _ => {}
+    }
+    if let TrustError::Store(detail) = &error {
+        api = api.with_cause(detail.clone());
+    }
+    api.into_response()
+}
+
+fn anchor_mutation_response(
+    mutation: AnchorMutation,
+    now: i64,
+    include_pem: bool,
+    status: StatusCode,
+) -> Response {
+    let mut view = anchor_view(&mutation.anchor, now, include_pem);
+    if let Some(object) = view.as_object_mut() {
+        object.insert("revision".to_string(), json!(mutation.revision));
+        object.insert("created".to_string(), json!(mutation.created));
+        object.insert("deduplicated".to_string(), json!(mutation.deduplicated));
+        if !mutation.warnings.is_empty() {
+            object.insert("warnings".to_string(), json!(mutation.warnings));
+        }
+    }
+    (status, Json(view)).into_response()
+}
+
+async fn list_trust_anchors(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(query): Query<AnchorQuery>,
+) -> Response {
+    if let Err(denied) = authorize(&state.config, peer, &headers) {
+        return denied.into_response();
+    }
+    let Some(trust) = state.trust.as_ref() else {
+        return trust_unavailable();
+    };
+    let now = crate::trust::now_secs();
+    let include_pem = query.include_pem.unwrap_or(false);
+    let (revision, generated_at, anchors) = trust.list();
+    let views: Vec<Value> = anchors
+        .iter()
+        .map(|anchor| anchor_view(anchor, now, include_pem))
+        .collect();
+    Json(json!({
+        "revision": revision,
+        "generated_at": generated_at,
+        "anchors": views,
+        "warnings": trust.warnings_now(),
+    }))
+    .into_response()
+}
+
+async fn get_trust_anchor(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if let Err(denied) = authorize(&state.config, peer, &headers) {
+        return denied.into_response();
+    }
+    let Some(trust) = state.trust.as_ref() else {
+        return trust_unavailable();
+    };
+    let Some(anchor) = trust.get(&id) else {
+        return trust_error_response(TrustError::NotFound, Some(&id));
+    };
+    let (revision, _generated_at, _) = trust.list();
+    let now = crate::trust::now_secs();
+    let mut view = anchor_view(&anchor, now, true);
+    if let Some(object) = view.as_object_mut() {
+        object.insert("revision".to_string(), json!(revision));
+    }
+    Json(view).into_response()
+}
+
+async fn create_trust_anchor(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(query): Query<AnchorQuery>,
+    Json(body): Json<AnchorRequest>,
+) -> Response {
+    let operator = match authorize(&state.config, peer, &headers) {
+        Ok(operator) => operator,
+        Err(denied) => return denied.into_response(),
+    };
+    let reason = match reason_from(query.reason) {
+        Ok(reason) => reason,
+        Err(response) => return response,
+    };
+    let Some(trust) = state.trust.as_ref() else {
+        return trust_unavailable();
+    };
+    let id = body.id.clone();
+    let input = AnchorInput {
+        id: body.id,
+        kind: body.kind,
+        service: body.service,
+        hosts: body.hosts,
+        pem: body.pem,
+        enabled: body.enabled,
+    };
+    match trust.create(input, &operator) {
+        Ok(mutation) => {
+            let status = if mutation.created {
+                StatusCode::CREATED
+            } else {
+                StatusCode::OK
+            };
+            log::info!(
+                "event=TrustAnchorChanged action=create id={} created={} deduplicated={} operator={operator} reason={reason:?} revision={}",
+                mutation.anchor.id,
+                mutation.created,
+                mutation.deduplicated,
+                mutation.revision
+            );
+            anchor_mutation_response(mutation, crate::trust::now_secs(), false, status)
+        }
+        Err(error) => trust_error_response(error, Some(&id)),
+    }
+}
+
+async fn replace_trust_anchor(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<AnchorQuery>,
+    Json(body): Json<AnchorRequest>,
+) -> Response {
+    let operator = match authorize(&state.config, peer, &headers) {
+        Ok(operator) => operator,
+        Err(denied) => return denied.into_response(),
+    };
+    let reason = match reason_from(query.reason) {
+        Ok(reason) => reason,
+        Err(response) => return response,
+    };
+    if !body.id.is_empty() && body.id != id {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "trust_anchor_invalid_pem",
+            format!("body id {:?} does not match path id {id:?}", body.id),
+        );
+    }
+    let Some(trust) = state.trust.as_ref() else {
+        return trust_unavailable();
+    };
+    let input = AnchorInput {
+        id: id.clone(),
+        kind: body.kind,
+        service: body.service,
+        hosts: body.hosts,
+        pem: body.pem,
+        enabled: body.enabled,
+    };
+    match trust.replace(&id, input, &operator) {
+        Ok(mutation) => {
+            log::info!(
+                "event=TrustAnchorChanged action=update id={} operator={operator} reason={reason:?} revision={}",
+                mutation.anchor.id,
+                mutation.revision
+            );
+            anchor_mutation_response(mutation, crate::trust::now_secs(), false, StatusCode::OK)
+        }
+        Err(error) => trust_error_response(error, Some(&id)),
+    }
+}
+
+async fn toggle_trust_anchor(
+    state: AppState,
+    peer: SocketAddr,
+    headers: HeaderMap,
+    id: String,
+    query: ReasonQuery,
+    body: axum::body::Bytes,
+    enabled: bool,
+) -> Response {
+    let operator = match authorize(&state.config, peer, &headers) {
+        Ok(operator) => operator,
+        Err(denied) => return denied.into_response(),
+    };
+    let mut reason = match reason_from(query.reason) {
+        Ok(reason) => reason,
+        Err(response) => return response,
+    };
+    if reason.is_empty() && !body.is_empty() {
+        #[derive(Deserialize)]
+        struct ToggleBody {
+            #[serde(default)]
+            reason: Option<String>,
+        }
+        match serde_json::from_slice::<ToggleBody>(&body) {
+            Ok(parsed) => match reason_from(parsed.reason) {
+                Ok(parsed) => reason = parsed,
+                Err(response) => return response,
+            },
+            Err(error) => {
+                return err(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    format!("invalid JSON body: {error}"),
+                );
+            }
+        }
+    }
+    let Some(trust) = state.trust.as_ref() else {
+        return trust_unavailable();
+    };
+    match trust.set_enabled(&id, enabled, &operator) {
+        Ok(mutation) => {
+            log::info!(
+                "event=TrustAnchorChanged action={} id={} operator={operator} reason={reason:?} revision={}",
+                if enabled { "enable" } else { "disable" },
+                mutation.anchor.id,
+                mutation.revision
+            );
+            anchor_mutation_response(mutation, crate::trust::now_secs(), false, StatusCode::OK)
+        }
+        Err(error) => trust_error_response(error, Some(&id)),
+    }
+}
+
+async fn enable_trust_anchor(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<ReasonQuery>,
+    body: axum::body::Bytes,
+) -> Response {
+    toggle_trust_anchor(state, peer, headers, id, query, body, true).await
+}
+
+async fn disable_trust_anchor(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<ReasonQuery>,
+    body: axum::body::Bytes,
+) -> Response {
+    toggle_trust_anchor(state, peer, headers, id, query, body, false).await
+}
+
+async fn delete_trust_anchor(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<ReasonQuery>,
+) -> Response {
+    let operator = match authorize(&state.config, peer, &headers) {
+        Ok(operator) => operator,
+        Err(denied) => return denied.into_response(),
+    };
+    let reason = match reason_from(query.reason) {
+        Ok(reason) => reason,
+        Err(response) => return response,
+    };
+    let Some(trust) = state.trust.as_ref() else {
+        return trust_unavailable();
+    };
+    match trust.delete(&id, &operator) {
+        Ok(mutation) => {
+            log::info!(
+                "event=TrustAnchorChanged action=delete id={} operator={operator} reason={reason:?} revision={}",
+                mutation.anchor.id,
+                mutation.revision
+            );
+            Json(json!({
+                "id": mutation.anchor.id,
+                "deleted": true,
+                "revision": mutation.revision,
+                "warnings": mutation.warnings,
+            }))
+            .into_response()
+        }
+        Err(error) => trust_error_response(error, Some(&id)),
+    }
+}
+
+async fn list_issuer_keys(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(denied) = authorize(&state.config, peer, &headers) {
+        return denied.into_response();
+    }
+    if let Some(service) = state.issuer_keys.as_ref() {
+        return Json(service.view()).into_response();
+    }
+    let mut keys = Vec::new();
+    if let Some(signing) = state.config.issue.signing_key.as_ref() {
+        keys.push(json!({
+            "kid": signing.kid(),
+            "alg": signing.alg().as_str(),
+            "purpose": ["credential"],
+            "status": "active",
+            "public_key": signing.public_hex(),
+            "public_key_line": signing.public_line(),
+        }));
+    }
+    if let Some(trust) = state.trust.as_ref()
+        && let (Some(hex), Some(alg), Some(kid)) = (
+            trust.signing_public_hex(),
+            trust.signing_alg(),
+            trust.signing_kid(),
+        )
+    {
+        keys.push(json!({
+            "kid": kid,
+            "alg": alg.as_str(),
+            "purpose": ["trust-bundle"],
+            "status": "active",
+            "public_key": hex,
+            "public_key_line": format!("{}:{hex}", alg.as_str()),
+        }));
+    }
+    Json(json!({ "generation": 0, "keys": keys })).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateIssuerKeyRequest {
+    alg: String,
+    #[serde(default)]
+    kid: Option<String>,
+    #[serde(default)]
+    ttl_seconds: Option<u64>,
+    #[serde(default)]
+    purpose: Option<String>,
+}
+
+fn issuer_keys_unavailable() -> Response {
+    ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "issuer_keys_unavailable",
+        "issuer keyset is not configured; set [issue] signing_dir and issuer_root_key",
+    )
+    .with_retryable(false)
+    .into_response()
+}
+
+fn issuer_key_error(error: KeyError) -> Response {
+    let status = StatusCode::from_u16(error.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let mut api = ApiError::new(status, error.code(), error.to_string());
+    if matches!(error, KeyError::Store(_)) {
+        api = api.with_retryable(false);
+    }
+    api.into_response()
+}
+
+fn issuer_key_view(key: &wist_auth::trust_bundle::IssuerPublicKey) -> Value {
+    let mut value = serde_json::to_value(key).unwrap_or_else(|_| json!({}));
+    if let Some(object) = value.as_object_mut() {
+        let line = if key.alg == SignatureAlgorithm::Ed25519 {
+            key.public_key.clone()
+        } else {
+            format!("{}:{}", key.alg.as_str(), key.public_key)
+        };
+        object.insert("public_key_line".to_string(), json!(line));
+    }
+    value
+}
+
+async fn create_issuer_key(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<CreateIssuerKeyRequest>,
+) -> Response {
+    let operator = match authorize(&state.config, peer, &headers) {
+        Ok(operator) => operator,
+        Err(denied) => return denied.into_response(),
+    };
+    let Some(service) = state.issuer_keys.as_ref() else {
+        return issuer_keys_unavailable();
+    };
+    let purpose = match body
+        .purpose
+        .as_deref()
+        .map(str::trim)
+        .filter(|purpose| !purpose.is_empty())
+    {
+        None | Some("credential") => KeyPurpose::Credential,
+        Some("trust-bundle") => KeyPurpose::TrustBundle,
+        Some(other) => {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "invalid_key_purpose",
+                format!(
+                    "purpose {other:?} is not supported; use \"credential\" or \"trust-bundle\""
+                ),
+            );
+        }
+    };
+    let alg = match SignatureAlgorithm::parse(&body.alg) {
+        Ok(alg) => alg,
+        Err(error) => return err(StatusCode::BAD_REQUEST, "invalid_key_algorithm", error),
+    };
+    match service.create_key(alg, purpose, body.kid.as_deref(), body.ttl_seconds) {
+        Ok(key) => {
+            log::info!(
+                "event=IssuerKeyCreated kid={} alg={} purpose={} operator={operator}",
+                key.kid,
+                alg.as_str(),
+                purpose.as_str()
+            );
+            (
+                StatusCode::CREATED,
+                Json(json!({
+                    "key": issuer_key_view(&key),
+                    "generation": service.generation(),
+                })),
+            )
+                .into_response()
+        }
+        Err(error) => issuer_key_error(error),
+    }
+}
+
+async fn activate_issuer_key(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    AxumPath(kid): AxumPath<String>,
+) -> Response {
+    let operator = match authorize(&state.config, peer, &headers) {
+        Ok(operator) => operator,
+        Err(denied) => return denied.into_response(),
+    };
+    let Some(service) = state.issuer_keys.as_ref() else {
+        return issuer_keys_unavailable();
+    };
+    let Some(target) = service.keyset().keys.into_iter().find(|key| key.kid == kid) else {
+        return issuer_key_error(KeyError::NotFound);
+    };
+    let alg = target.alg;
+    let purpose = if target.purpose.contains(&KeyPurpose::Credential) {
+        KeyPurpose::Credential
+    } else {
+        KeyPurpose::TrustBundle
+    };
+    if alg != SignatureAlgorithm::Ed25519 {
+        let unsupported: Vec<String> = state
+            .peers
+            .list()
+            .into_iter()
+            .filter(|item| {
+                item.endpoint
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|endpoint| !endpoint.is_empty())
+            })
+            .filter(|item| {
+                let status = state.peers.trust_push(&item.name);
+                !status
+                    .supported_algs
+                    .iter()
+                    .any(|reported| reported == alg.as_str())
+            })
+            .map(|item| item.name)
+            .collect();
+        if !unsupported.is_empty() {
+            return ApiError::new(
+                StatusCode::CONFLICT,
+                "issuer_key_alg_unsupported_by_peer",
+                format!(
+                    "cannot activate {kid:?}: peers have not reported support for {}: {}",
+                    alg.as_str(),
+                    unsupported.join(", ")
+                ),
+            )
+            .with_field("alg", alg.as_str())
+            .with_field("peers", unsupported.join(","))
+            .into_response();
+        }
+    }
+    if purpose == KeyPurpose::TrustBundle && target.status == KeyStatus::Next {
+        // 先确认所有在线 peer 已接受含新 next 钥的 keyset：旧版 peer 无法通过
+        // keyset 热更新信任钥，切钥后会让它验不了新 bundle。
+        let required_generation = service.generation();
+        let pending: Vec<String> = state
+            .peers
+            .list()
+            .into_iter()
+            .filter(|item| {
+                item.endpoint
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|endpoint| !endpoint.is_empty())
+            })
+            .filter(|item| {
+                let status = state.peers.trust_push(&item.name);
+                status.issuer_keys_unsupported_endpoint.is_some()
+                    || status
+                        .issuer_keys_generation
+                        .is_none_or(|generation| generation < required_generation)
+            })
+            .map(|item| item.name)
+            .collect();
+        if !pending.is_empty() {
+            return ApiError::new(
+                StatusCode::CONFLICT,
+                "issuer_keys_generation_not_acknowledged",
+                format!(
+                    "cannot activate trust-bundle key {kid:?}: peers have not acknowledged keyset generation {required_generation}: {}",
+                    pending.join(", ")
+                ),
+            )
+            .with_field("generation", required_generation.to_string())
+            .with_field("peers", pending.join(","))
+            .into_response();
+        }
+        let Some(material) = service.key_material(&kid) else {
+            return issuer_key_error(KeyError::Conflict(format!(
+                "private key for issuer key {kid:?} is not available on this node"
+            )));
+        };
+        if let Some(trust) = state.trust.as_ref()
+            && let Err(error) =
+                trust.rotate_signing_key(BundleSigningKey::from_signing_key(&material))
+        {
+            return trust_error_response(error, None);
+        }
+    }
+    match service.activate_key(&kid) {
+        Ok(key) => {
+            log::info!(
+                "event=IssuerKeyActivated kid={} alg={} purpose={} operator={operator}",
+                key.kid,
+                alg.as_str(),
+                purpose.as_str()
+            );
+            Json(json!({
+                "key": issuer_key_view(&key),
+                "generation": service.generation(),
+            }))
+            .into_response()
+        }
+        Err(error) => issuer_key_error(error),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RotateTrustBundleKeyRequest {
+    #[serde(default)]
+    kid: Option<String>,
+    #[serde(default)]
+    timeout_seconds: Option<u64>,
+}
+
+/// 一键轮换 trust-bundle 签名钥：生成 next → 等各 peer 确认 keyset 与算法支持 →
+/// 热切换 bundle 签名钥并递增 trust revision → 激活 keyset（旧钥 retired）。
+async fn rotate_trust_bundle_key(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<RotateTrustBundleKeyRequest>,
+) -> Response {
+    let operator = match authorize(&state.config, peer, &headers) {
+        Ok(operator) => operator,
+        Err(denied) => return denied.into_response(),
+    };
+    let Some(service) = state.issuer_keys.as_ref() else {
+        return issuer_keys_unavailable();
+    };
+    if state.trust.is_none() {
+        return trust_unavailable();
+    }
+
+    let requested_kid = body
+        .kid
+        .as_deref()
+        .map(str::trim)
+        .filter(|kid| !kid.is_empty());
+    let key = if let Some(kid) = requested_kid
+        && let Some(existing) = service
+            .keyset()
+            .keys
+            .into_iter()
+            .find(|item| item.kid == kid)
+    {
+        if !existing.purpose.contains(&KeyPurpose::TrustBundle)
+            || existing.status != KeyStatus::Next
+        {
+            return issuer_key_error(KeyError::Conflict(format!(
+                "issuer key {kid:?} exists but is not a next trust-bundle key"
+            )));
+        }
+        existing
+    } else {
+        match service.create_key(
+            SignatureAlgorithm::EcdsaP384Sha384,
+            KeyPurpose::TrustBundle,
+            requested_kid,
+            None,
+        ) {
+            Ok(key) => key,
+            Err(error) => return issuer_key_error(error),
+        }
+    };
+    let kid = key.kid.clone();
+    let required_generation = service.generation();
+    let timeout = Duration::from_secs(body.timeout_seconds.unwrap_or(180).clamp(1, 900));
+    let started = std::time::Instant::now();
+    loop {
+        let pending: Vec<String> = state
+            .peers
+            .list()
+            .into_iter()
+            .filter(has_endpoint)
+            .filter(|item| {
+                let status = state.peers.trust_push(&item.name);
+                status.issuer_keys_unsupported_endpoint.is_some()
+                    || status
+                        .issuer_keys_generation
+                        .is_none_or(|generation| generation < required_generation)
+            })
+            .map(|item| item.name)
+            .collect();
+        if pending.is_empty() {
+            break;
+        }
+        if started.elapsed() >= timeout {
+            return ApiError::new(
+                StatusCode::CONFLICT,
+                "issuer_key_rotation_timeout",
+                format!(
+                    "cannot rotate trust-bundle key {kid:?}: peers have not acknowledged keyset generation {required_generation}: {}",
+                    pending.join(", ")
+                ),
+            )
+            .with_field("kid", kid.clone())
+            .with_field("generation", required_generation.to_string())
+            .with_field("peers", pending.join(","))
+            .into_response();
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+
+    let Some(material) = service.key_material(&kid) else {
+        return issuer_key_error(KeyError::Conflict(format!(
+            "private key for issuer key {kid:?} is not available on this node"
+        )));
+    };
+    if let Some(trust) = state.trust.as_ref()
+        && let Err(error) = trust.rotate_signing_key(BundleSigningKey::from_signing_key(&material))
+    {
+        return trust_error_response(error, None);
+    }
+    match service.activate_key(&kid) {
+        Ok(activated) => {
+            log::info!(
+                "event=IssuerKeyRotated kid={} purpose=trust-bundle operator={operator} generation={}",
+                activated.kid,
+                service.generation()
+            );
+            Json(json!({
+                "rotated": true,
+                "key": issuer_key_view(&activated),
+                "generation": service.generation(),
+            }))
+            .into_response()
+        }
+        Err(error) => issuer_key_error(error),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RotateIssuerRootRequest {
+    #[serde(default)]
+    kid: Option<String>,
+    #[serde(default)]
+    timeout_seconds: Option<u64>,
+}
+
+fn root_rotation_timeout(phase: &str, kid: &str, generation: u64, pending: &[String]) -> Response {
+    ApiError::new(
+        StatusCode::CONFLICT,
+        "root_rotation_timeout",
+        format!(
+            "issuer root rotation {kid:?} timed out in phase {phase}: peers have not acknowledged keyset generation {generation}: {}",
+            pending.join(", ")
+        ),
+    )
+    .with_field("phase", phase)
+    .with_field("kid", kid)
+    .with_field("generation", generation.to_string())
+    .with_field("peers", pending.join(","))
+    .into_response()
+}
+
+/// 手动触发 issuer root 轮换（应急/测试入口）；正常由内置定时任务驱动。
+async fn rotate_issuer_root(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<RotateIssuerRootRequest>,
+) -> Response {
+    let operator = match authorize(&state.config, peer, &headers) {
+        Ok(operator) => operator,
+        Err(denied) => return denied.into_response(),
+    };
+    let timeout = Duration::from_secs(body.timeout_seconds.unwrap_or(180).clamp(1, 900));
+    match rotate_root(
+        &state,
+        body.kid.as_deref(),
+        timeout,
+        "manual",
+        Some(&operator),
+    )
+    .await
+    {
+        Ok(done) => {
+            log::info!(
+                "event=IssuerRootRotated kid={} generation={} removed={:?} operator={operator}",
+                done.kid,
+                done.generation,
+                done.removed_roots
+            );
+            Json(json!({
+                "rotated": true,
+                "kid": done.kid,
+                "generation": done.generation,
+                "roots": done.roots,
+                "removed_roots": done.removed_roots,
+            }))
+            .into_response()
+        }
+        Err(RootRotationError::Unavailable) => issuer_keys_unavailable(),
+        Err(RootRotationError::UnsupportedPeers(peers)) => ApiError::new(
+            StatusCode::CONFLICT,
+            "root_rotation_unsupported_by_peer",
+            format!(
+                "cannot rotate issuer root: peers have not reported root_rotation support: {}",
+                peers.join(", ")
+            ),
+        )
+        .with_field("peers", peers.join(","))
+        .into_response(),
+        Err(RootRotationError::Key(error)) => issuer_key_error(error),
+        Err(RootRotationError::Timeout {
+            phase,
+            kid,
+            generation,
+            pending,
+        }) => root_rotation_timeout(phase, &kid, generation, &pending),
+    }
+}
+
+async fn retire_issuer_key(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    AxumPath(kid): AxumPath<String>,
+) -> Response {
+    let operator = match authorize(&state.config, peer, &headers) {
+        Ok(operator) => operator,
+        Err(denied) => return denied.into_response(),
+    };
+    let Some(service) = state.issuer_keys.as_ref() else {
+        return issuer_keys_unavailable();
+    };
+    match service.retire_key(&kid) {
+        Ok(key) => {
+            log::info!("event=IssuerKeyRetired kid={} operator={operator}", key.kid);
+            Json(json!({
+                "key": issuer_key_view(&key),
+                "generation": service.generation(),
+            }))
+            .into_response()
+        }
+        Err(error) => issuer_key_error(error),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TrustBundleSettingsRequest {
+    include_issuer_keys_in_bundle: bool,
+}
+
+async fn get_trust_bundle_settings(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(denied) = authorize(&state.config, peer, &headers) {
+        return denied.into_response();
+    }
+    let Some(trust) = state.trust.as_ref() else {
+        return trust_unavailable();
+    };
+    Json(json!({
+        "include_issuer_keys_in_bundle": trust.include_issuer_keys_in_bundle(),
+        "issuer_keys_available": trust.issuer_keys_available(),
+        "issuer_keys_generation": trust.issuer_keys_generation(),
+        "revision": trust.list().0,
+    }))
+    .into_response()
+}
+
+async fn put_trust_bundle_settings(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<TrustBundleSettingsRequest>,
+) -> Response {
+    let operator = match authorize(&state.config, peer, &headers) {
+        Ok(operator) => operator,
+        Err(denied) => return denied.into_response(),
+    };
+    let Some(trust) = state.trust.as_ref() else {
+        return trust_unavailable();
+    };
+    match trust.set_include_issuer_keys_in_bundle(body.include_issuer_keys_in_bundle) {
+        Ok(revision) => {
+            log::info!(
+                "event=TrustBundleSettingsChanged operator={operator} include_issuer_keys_in_bundle={} revision={:?}",
+                body.include_issuer_keys_in_bundle,
+                revision
+            );
+            Json(json!({
+                "include_issuer_keys_in_bundle": trust.include_issuer_keys_in_bundle(),
+                "changed": revision.is_some(),
+                "revision": revision.unwrap_or_else(|| trust.list().0),
+            }))
+            .into_response()
+        }
+        Err(error) => trust_error_response(error, None),
+    }
+}
+
+async fn get_trust_bundle(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(query): Query<BundleQuery>,
+) -> Response {
+    if let Err(denied) = authorize(&state.config, peer, &headers) {
+        return denied.into_response();
+    }
+    let service = match query
+        .service
+        .as_deref()
+        .map(str::trim)
+        .filter(|service| !service.is_empty())
+    {
+        Some(service) => {
+            if !crate::trust::is_valid_name(service) {
+                return err(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_service",
+                    format!("service {service:?} is invalid"),
+                );
+            }
+            Some(service.to_string())
+        }
+        None => None,
+    };
+    let format = query.format.as_deref().unwrap_or("").trim();
+    let summary = match format {
+        "" | "full" | "bundle" => false,
+        "summary" => true,
+        other => {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "invalid_format",
+                format!("unknown format {other:?}; use summary"),
+            );
+        }
+    };
+    let Some(trust) = state.trust.as_ref() else {
+        return trust_unavailable();
+    };
+    let now = crate::trust::now_secs();
+    match trust.bundle(service.as_deref(), now) {
+        Ok((bundle, etag)) => {
+            let mut out = HeaderMap::new();
+            if let Ok(value) = HeaderValue::from_str(&etag) {
+                out.insert(header::ETAG, value);
+            }
+            out.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            let matched = headers
+                .get(header::IF_NONE_MATCH)
+                .and_then(|value| value.to_str().ok())
+                .map(|value| {
+                    let value = value.trim();
+                    value == "*" || value.trim_start_matches("W/") == etag
+                })
+                .unwrap_or(false);
+            if matched {
+                return (StatusCode::NOT_MODIFIED, out).into_response();
+            }
+            if summary {
+                let anchors: Vec<Value> = bundle
+                    .anchors
+                    .iter()
+                    .map(|anchor| {
+                        json!({
+                            "id": anchor.id,
+                            "kind": anchor.kind,
+                            "service": anchor.service,
+                            "hosts": anchor.hosts,
+                            "sha256": anchor.sha256,
+                            "subject": anchor.subject,
+                            "not_after": anchor.not_after,
+                            "expired": timestamp_expired(&anchor.not_after, now),
+                        })
+                    })
+                    .collect();
+                let issuer_key = json!({
+                    "kid": trust.signing_kid(),
+                    "alg": trust.signing_alg().map(|alg| alg.as_str()),
+                });
+                let issuer_keys = bundle.issuer_keys.as_ref().map(|keyset| {
+                    let keys: Vec<Value> = keyset
+                        .keys
+                        .iter()
+                        .map(|key| {
+                            json!({
+                                "kid": key.kid,
+                                "alg": key.alg,
+                                "purpose": key.purpose,
+                                "status": key.status,
+                                "not_after": key.not_after,
+                            })
+                        })
+                        .collect();
+                    json!({
+                        "generation": keyset.generation,
+                        "keys": keys,
+                        "signatures": keyset.signatures.len(),
+                    })
+                });
+                return (
+                    StatusCode::OK,
+                    out,
+                    Json(json!({
+                        "revision": bundle.revision,
+                        "generated_at": bundle.generated_at,
+                        "issuer": bundle.issuer,
+                        "service": service,
+                        "issuer_key": issuer_key,
+                        "include_issuer_keys_in_bundle": trust.include_issuer_keys_in_bundle(),
+                        "issuer_keys": issuer_keys,
+                        "anchors": anchors,
+                    })),
+                )
+                    .into_response();
+            }
+            (StatusCode::OK, out, Json(bundle)).into_response()
+        }
+        Err(error) => trust_error_response(error, None),
+    }
+}
+
+fn candidate_id_for_peer(service: &str) -> String {
+    let mut out = String::from("peer-");
+    for ch in service.chars() {
+        let ch = ch.to_ascii_lowercase();
+        out.push(
+            if ch.is_ascii_lowercase() || ch.is_ascii_digit() || matches!(ch, '.' | '_' | '-') {
+                ch
+            } else {
+                '-'
+            },
+        );
+    }
+    out.truncate(64);
+    out
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReportAnchorRequest {
+    #[serde(default)]
+    id: Option<String>,
+    kind: AnchorKind,
+    pem: String,
+}
+
+/// 服务侧持券上报证书/CA：**不消耗券**，一律落候选 `enabled=false`；
+/// 只能报自己的身份（`service = ticket.peer`、`hosts = [peer.host]`），
+/// `peer.host` 必须已登记且出现在证书 SAN 里（禁止从 SAN 回填）。
+async fn report_enroll_trust_anchor(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    AxumPath(token): AxumPath<String>,
+    Json(body): Json<ReportAnchorRequest>,
+) -> Response {
+    if peer_denied(&state.config, peer.ip()) {
+        log::warn!("untrusted peer tried to report a trust anchor: {peer}");
+        return err(
+            StatusCode::UNAUTHORIZED,
+            "untrusted_peer",
+            "peer is not in server.trusted_peers",
+        );
+    }
+    let Some(ticket) = state.boarding.peek(&token) else {
+        return err(
+            StatusCode::GONE,
+            "script_link_expired",
+            "this onboarding link is unknown, expired, or already used; mint a new one",
+        );
+    };
+    let Some(target) = state.peers.get(&ticket.peer) else {
+        return err(
+            StatusCode::GONE,
+            "script_link_expired",
+            "this onboarding link is no longer usable",
+        );
+    };
+    let Some(trust) = state.trust.as_ref() else {
+        return trust_unavailable();
+    };
+    let Some(host) = target
+        .host
+        .as_deref()
+        .map(str::trim)
+        .filter(|host| !host.is_empty())
+    else {
+        return err(
+            StatusCode::CONFLICT,
+            "trust_anchor_host_unregistered",
+            format!(
+                "auth system {:?} has no registered host; register its host before reporting trust anchors",
+                target.name
+            ),
+        );
+    };
+    let host = host.to_ascii_lowercase();
+    let san_names = match certificate_dns_names(&body.pem) {
+        Ok(names) => names,
+        Err(error) => return trust_error_response(TrustError::from(error), body.id.as_deref()),
+    };
+    if !san_names.iter().any(|name| name == &host) {
+        return err(
+            StatusCode::CONFLICT,
+            "trust_anchor_host_unregistered",
+            format!(
+                "reported certificate SAN {san_names:?} does not include the registered host {host:?}"
+            ),
+        );
+    }
+    let (sha256, _, _, _, _, _) = match inspect_bundle_pem(&body.pem) {
+        Ok(values) => values,
+        Err(error) => return trust_error_response(TrustError::from(error), body.id.as_deref()),
+    };
+    let service = target.name.to_ascii_lowercase();
+    let base: String = candidate_id_for_peer(&service).chars().take(50).collect();
+    let id = match body
+        .id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        Some(id) => id.to_string(),
+        None => format!("{base}-{}", &sha256[..12]),
+    };
+    if let Some(existing) = trust.get(&id)
+        && (existing.source != AnchorSource::Peer || existing.service != service)
+    {
+        return err(
+            StatusCode::FORBIDDEN,
+            "trust_anchor_scope_forbidden",
+            format!(
+                "trust anchor {id:?} belongs to another owner (source={}, service={}); \
+                 choose a different id",
+                existing.source.as_str(),
+                existing.service
+            ),
+        );
+    }
+    let input = AnchorInput {
+        id: id.clone(),
+        kind: body.kind,
+        service,
+        hosts: vec![host],
+        pem: body.pem,
+        enabled: false,
+    };
+    match trust.upsert_candidate(
+        &id,
+        input,
+        AnchorSource::Peer,
+        &format!("peer:{}", target.name),
+    ) {
+        Ok(mutation) => {
+            let status = if mutation.created {
+                StatusCode::CREATED
+            } else {
+                StatusCode::OK
+            };
+            log::info!(
+                "event=TrustAnchorReported peer={} id={} created={} deduplicated={} revision={}",
+                target.name,
+                mutation.anchor.id,
+                mutation.created,
+                mutation.deduplicated,
+                mutation.revision
+            );
+            anchor_mutation_response(mutation, crate::trust::now_secs(), false, status)
+        }
+        Err(error) => trust_error_response(error, Some(&id)),
     }
 }
 
@@ -529,17 +1834,16 @@ async fn fetch_script(
         "{}/enroll/{token}/certificate",
         public_base(&state.config.server, &headers).unwrap_or_default()
     );
-    let issuer_public = state
-        .config
-        .issue
-        .signing_key
-        .as_ref()
-        .map(|key| key.public_hex());
-    match crate::onboarding::render_script(
+    let issuer_public = issuer_signing_pub_line(&state);
+    let trust_bundle_public = trust_bundle_signing_pub_line(&state);
+    let issuer_root_public = issuer_root_pub_line(&state);
+    match crate::onboarding::render_script_with_trust(
         &target,
         &client_ca,
         &enroll_url,
         issuer_public.as_deref(),
+        trust_bundle_public.as_deref(),
+        issuer_root_public.as_deref(),
         target.config_path.as_deref(),
         target.restart_cmd.as_deref(),
     ) {
@@ -617,18 +1921,16 @@ async fn enroll_bundle(
     );
     let mut out = HeaderMap::new();
     out.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    let trust_bundle_pub = trust_bundle_signing_pub_line(&state);
     (
         StatusCode::OK,
         out,
         Json(json!({
             "peer": target.name,
             "client_ca_pem": client_ca,
-            "issuer_signing_pub": state
-                .config
-                .issue
-                .signing_key
-                .as_ref()
-                .map(|key| key.public_hex()),
+            "issuer_signing_pub": issuer_signing_pub_line(&state),
+            "trust_bundle_signing_pub": trust_bundle_pub,
+            "issuer_root_pub": issuer_root_pub_line(&state),
             "enroll_path": format!("/enroll/{token}/certificate"),
         })),
     )
@@ -686,6 +1988,37 @@ async fn enroll_peer_info(
         })),
     )
         .into_response()
+}
+
+fn issuer_signing_pub_line(state: &AppState) -> Option<String> {
+    state
+        .issuer_keys
+        .as_ref()
+        .and_then(|service| service.active_credential_public_line())
+        .or_else(|| {
+            state
+                .config
+                .issue
+                .signing_key
+                .as_ref()
+                .map(|key| key.public_line())
+        })
+}
+
+fn issuer_root_pub_line(state: &AppState) -> Option<String> {
+    state
+        .issuer_keys
+        .as_ref()
+        .map(|service| service.root_public_line())
+}
+
+fn trust_bundle_signing_pub_line(state: &AppState) -> Option<String> {
+    state.trust.as_ref().and_then(|trust| {
+        trust
+            .signing_public_hex()
+            .zip(trust.signing_alg())
+            .map(|(hex, alg)| format!("{}:{hex}", alg.as_str()))
+    })
 }
 
 fn client_ca_pem(config: &Config) -> Option<String> {
@@ -920,6 +2253,32 @@ async fn enroll_peer(
             "peer {} reported endpoint {reported:?} but keeps the registered {stored:?}",
             target.name
         );
+    }
+
+    // ⑦′ 把 cred 自己签出的证书登记为候选锚（enabled=false，管理员批准才启用）。
+    if let Some(trust) = state.trust.as_ref() {
+        let service = target.name.to_ascii_lowercase();
+        let id = candidate_id_for_peer(&service);
+        let input = AnchorInput {
+            id: id.clone(),
+            kind: AnchorKind::Leaf,
+            service,
+            hosts: vec![san.to_ascii_lowercase()],
+            pem: issued.certificate_pem.clone(),
+            enabled: false,
+        };
+        match trust.upsert_candidate(&id, input, AnchorSource::Peer, "cred-enroll") {
+            Ok(mutation) if mutation.created => log::info!(
+                "trust anchor candidate registered: id={} revision={}",
+                mutation.anchor.id,
+                mutation.revision
+            ),
+            Ok(_) => {}
+            Err(error) => log::warn!(
+                "could not register enrolled certificate of {} as trust candidate: {error}",
+                target.name
+            ),
+        }
     }
 
     log::info!(
@@ -1801,7 +3160,7 @@ fn sha256_hex(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{IssueConfig, OnboardingConfig, ServerConfig, StorageConfig};
+    use crate::config::{IssueConfig, OnboardingConfig, ServerConfig, StorageConfig, TrustConfig};
     use crate::onboarding::TicketStore;
 
     use axum::body::Body;
@@ -1874,6 +3233,9 @@ mod tests {
                     break_glass_max_ttl_seconds: 7_776_000,
                     overlap_seconds: 300,
                     signing_key: None,
+                    signing_dir: None,
+                    issuer_roots: Vec::new(),
+                    issuer_root_rotate_days: 0,
                 },
                 push: None,
                 onboarding: OnboardingConfig {
@@ -1887,8 +3249,18 @@ mod tests {
                     heartbeat_seconds: 30,
                     peer_dirs: Vec::new(),
                 },
+                trust: TrustConfig {
+                    store_path: dir.path.join("trust-anchors.json"),
+                    expiry_warn_days: 30,
+                    include_issuer_keys_in_bundle: false,
+                    signing_key: None,
+                },
             };
             let store = Store::open(config.storage.path.clone()).expect("open store");
+            let trust = Arc::new(
+                TrustService::open(config.trust.store_path.clone(), None, 30)
+                    .expect("open trust service"),
+            );
             Self {
                 _dir: dir,
                 state: AppState {
@@ -1898,6 +3270,8 @@ mod tests {
                     boarding: Arc::new(TicketStore::new(900)),
                     signer: None,
                     peers,
+                    trust: Some(trust),
+                    issuer_keys: None,
                 },
             }
         }
@@ -1974,6 +3348,138 @@ mod tests {
             self.state.config = Arc::new(config);
             self.state.signer = Some(Arc::new(signer));
             self
+        }
+
+        /// 配上 P-384 issuer keyset（root key + signing_dir + legacy Ed25519 钥）。
+        fn with_issuer_keys(self) -> Self {
+            self.with_issuer_roots_days(1, 0)
+        }
+
+        /// 配上 issuer keyset 并启用自动 root 轮换周期（天）。
+        fn with_issuer_keys_rotate_days(self, days: u64) -> Self {
+            self.with_issuer_roots_days(1, days)
+        }
+
+        /// 配两把 root（过渡期双签）：用于验证接入包/keyset 多 root 下发。
+        fn with_two_issuer_roots(self) -> Self {
+            self.with_issuer_roots_days(2, 0)
+        }
+
+        fn with_issuer_roots_days(mut self, root_count: usize, rotate_days: u64) -> Self {
+            let (legacy_pkcs8, _) = wist_auth::signing::generate_signing_key(
+                wist_auth::signing::SignatureAlgorithm::Ed25519,
+            )
+            .expect("legacy key");
+            let legacy =
+                crate::config::SigningKey::from_pkcs8(legacy_pkcs8).expect("legacy signer");
+            let mut roots = Vec::new();
+            for index in 0..root_count {
+                let (root_pkcs8, _) = wist_auth::signing::generate_signing_key(
+                    wist_auth::signing::SignatureAlgorithm::EcdsaP384Sha384,
+                )
+                .expect("root key");
+                let name = if index == 0 {
+                    "issuer-root.key".to_string()
+                } else {
+                    format!("issuer-root-{}.key", index + 1)
+                };
+                let path = self._dir.path.join(name);
+                std::fs::write(&path, root_pkcs8).unwrap();
+                roots.push(crate::config::IssuerRootConfig {
+                    path,
+                    alg: wist_auth::signing::SignatureAlgorithm::EcdsaP384Sha384,
+                    kid: format!("root-{}", index + 1),
+                });
+            }
+            let mut config = (*self.state.config).clone();
+            config.issue.signing_key = Some(legacy.clone());
+            config.issue.signing_dir = Some(self._dir.path.join("signing"));
+            config.issue.issuer_roots = roots;
+            config.issue.issuer_root_rotate_days = rotate_days;
+            self.state.config = Arc::new(config);
+            let slot = Arc::new(std::sync::RwLock::new(Some(Arc::new(legacy))));
+            let trust_info = self.state.trust.as_ref().and_then(|trust| {
+                trust.signing_public_hex().and_then(|hex| {
+                    trust.signing_alg().and_then(|alg| {
+                        trust
+                            .signing_kid()
+                            .map(|kid| crate::issuer_keys::TrustKeyInfo {
+                                kid,
+                                alg,
+                                public_key: hex,
+                            })
+                    })
+                })
+            });
+            let bundle_slot = self
+                .state
+                .trust
+                .as_ref()
+                .map(|trust| trust.signer_slot())
+                .unwrap_or_else(|| Arc::new(std::sync::RwLock::new(None)));
+            let service = crate::issuer_keys::IssuerKeyService::open(
+                &self.state.config.issue,
+                trust_info,
+                slot,
+                bundle_slot,
+            )
+            .expect("open keyset")
+            .expect("keyset enabled");
+            if let Some(trust) = self.state.trust.as_ref() {
+                let reopened = TrustService::open_with_signer_slot_and_settings(
+                    self.state.config.trust.store_path.clone(),
+                    trust.signer_slot(),
+                    self.state.config.trust.expiry_warn_days,
+                    trust.include_issuer_keys_in_bundle(),
+                    Some(service.clone()),
+                )
+                .expect("reopen trust with issuer keys");
+                self.state.trust = Some(Arc::new(reopened));
+            }
+            self.state.issuer_keys = Some(service);
+            self
+        }
+
+        /// 配上 P-384 trust-bundle 签名钥（bundle 生成/验证用）。
+        fn with_trust_signing(mut self) -> Self {
+            let (pkcs8, _public) = wist_auth::signing::generate_signing_key(
+                wist_auth::signing::SignatureAlgorithm::EcdsaP384Sha384,
+            )
+            .expect("generate signing key");
+            let path = self._dir.path.join("trust-bundle.key");
+            std::fs::write(&path, pkcs8).unwrap();
+            let key = crate::trust::BundleSigningKey::load(&crate::config::BundleKeyConfig {
+                path,
+                alg: "ecdsa-p384-sha384".to_string(),
+                kid: "trust-bundle-1".to_string(),
+            })
+            .expect("load signing key");
+            let trust =
+                TrustService::open(self.state.config.trust.store_path.clone(), Some(key), 30)
+                    .expect("open trust service");
+            self.state.trust = Some(Arc::new(trust));
+            self
+        }
+
+        /// 带上 `If-None-Match` 发请求（ETag/304 用）。
+        async fn call_with_if_none_match(
+            &self,
+            uri: &str,
+            credential: &str,
+            etag: &str,
+        ) -> (StatusCode, HeaderMap) {
+            let request = Request::builder()
+                .method("GET")
+                .uri(uri)
+                .header("authorization", format!("Bearer {credential}"))
+                .header("if-none-match", etag)
+                .body(Body::empty())
+                .unwrap();
+            let peer: SocketAddr = "127.0.0.1:40000".parse().unwrap();
+            let mut request = request;
+            request.extensions_mut().insert(ConnectInfo(peer));
+            let response = router(self.state.clone()).oneshot(request).await.unwrap();
+            (response.status(), response.headers().clone())
         }
 
         async fn call(
@@ -2090,9 +3596,24 @@ mod tests {
             "POST /api/v1/peers/{name}/endpoint",
             "DELETE /api/v1/peers/{name}",
             "POST /api/v1/peers/{name}/enrollment-tickets",
+            "GET  /api/v1/trust-anchors",
+            "POST /api/v1/trust-anchors",
+            "GET  /api/v1/trust-anchors/{id}",
+            "PUT  /api/v1/trust-anchors/{id}",
+            "DELETE /api/v1/trust-anchors/{id}",
+            "POST /api/v1/trust-anchors/{id}/enable",
+            "POST /api/v1/trust-anchors/{id}/disable",
+            "GET  /api/v1/trust-bundle",
+            "GET  /api/v1/issuer-keys",
+            "POST /api/v1/issuer-keys",
+            "POST /api/v1/issuer-keys/{kid}/activate",
+            "POST /api/v1/issuer-keys/rotate-trust-bundle",
+            "POST /api/v1/issuer-keys/rotate-root",
+            "POST /api/v1/issuer-keys/{kid}/retire",
             "GET  /enroll/{token}/join.sh",
             "GET  /enroll/{token}/peer",
             "GET  /enroll/{token}/bundle",
+            "POST /enroll/{token}/trust-anchors",
             "POST /enroll/{token}/certificate",
         ] {
             assert!(endpoints.contains(&route), "landing is missing {route}");
@@ -4173,6 +5694,1645 @@ mod tests {
         let rule = parse_rule("127.0.0.1").expect("rule");
         assert!(rule.matches("127.0.0.1".parse().unwrap()));
         assert!(!rule.matches("127.0.0.2".parse().unwrap()));
+    }
+
+    // ── 信任锚 / trust bundle ─────────────────────────────────────────────
+
+    fn self_signed_cert(cn: &str, is_ca: bool, dns_names: &[&str]) -> String {
+        use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair, SanType};
+        let mut params = CertificateParams::default();
+        params.distinguished_name.push(DnType::CommonName, cn);
+        params.is_ca = if is_ca {
+            IsCa::Ca(BasicConstraints::Unconstrained)
+        } else {
+            IsCa::NoCa
+        };
+        if is_ca {
+            params.key_usages.push(rcgen::KeyUsagePurpose::KeyCertSign);
+        } else {
+            params.subject_alt_names = dns_names
+                .iter()
+                .map(|name| SanType::DnsName((*name).to_string().try_into().expect("dns name")))
+                .collect();
+        }
+        let key = KeyPair::generate().expect("key");
+        let cert = params.self_signed(&key).expect("self signed");
+        cert.pem()
+    }
+
+    fn anchor_body(id: &str, pem: &str, is_ca: bool, enabled: bool) -> Value {
+        json!({
+            "id": id,
+            "kind": if is_ca { "ca" } else { "leaf" },
+            "service": "wist-center",
+            "hosts": ["center.internal"],
+            "pem": pem,
+            "enabled": enabled,
+        })
+    }
+
+    #[tokio::test]
+    async fn trust_anchor_crud_is_idempotent_and_keeps_pem_out_of_list() {
+        let harness = Harness::new();
+        let pem = self_signed_cert("Test CA", true, &[]);
+        let other_pem = self_signed_cert("Other CA", true, &[]);
+
+        let (status, _) = harness
+            .call(
+                "POST",
+                "/api/v1/trust-anchors",
+                None,
+                "127.0.0.1",
+                Some(anchor_body("center-ca", &pem, true, true)),
+            )
+            .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        let (status, body) = harness
+            .call(
+                "POST",
+                "/api/v1/trust-anchors",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                Some(anchor_body("center-ca", &pem, true, true)),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert_eq!(body["id"], "center-ca");
+        assert_eq!(body["service"], "wist-center");
+        assert_eq!(body["revision"], 1);
+        assert_eq!(body["created"], true);
+        assert_eq!(body["scope"], "hosts");
+        assert!(body.get("pem").is_none());
+        let sha = body["sha256"].as_str().expect("sha256").to_string();
+
+        let (status, body) = harness
+            .call(
+                "POST",
+                "/api/v1/trust-anchors",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                Some(anchor_body("center-ca", &pem, true, true)),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["created"], false);
+        assert_eq!(body["revision"], 1);
+
+        let (status, body) = harness
+            .call(
+                "POST",
+                "/api/v1/trust-anchors",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                Some(anchor_body("center-ca", &other_pem, true, true)),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"]["code"], "trust_anchor_conflict");
+
+        // 同 (sha256, service) 已有一锚：换 id 重报也不新建。
+        let (status, body) = harness
+            .call(
+                "POST",
+                "/api/v1/trust-anchors",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                Some(anchor_body("center-ca-2", &pem, true, true)),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["id"], "center-ca");
+        assert_eq!(body["deduplicated"], true);
+
+        let (status, body) = harness
+            .call(
+                "GET",
+                "/api/v1/trust-anchors",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["revision"], 1);
+        let anchors = body["anchors"].as_array().expect("anchors");
+        assert_eq!(anchors.len(), 1);
+        assert!(anchors[0].get("pem").is_none());
+        assert_eq!(anchors[0]["sha256"], sha);
+
+        let (status, body) = harness
+            .call(
+                "GET",
+                "/api/v1/trust-anchors?include_pem=true",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["anchors"][0]["pem"], pem.trim());
+
+        let (status, body) = harness
+            .call(
+                "GET",
+                "/api/v1/trust-anchors/center-ca",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["revision"], 1);
+        assert_eq!(body["pem"], pem.trim());
+
+        let (status, body) = harness
+            .call(
+                "GET",
+                "/api/v1/trust-anchors/nope",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body["error"]["code"], "trust_anchor_not_found");
+
+        let (status, body) = harness
+            .call(
+                "POST",
+                "/api/v1/trust-anchors/center-ca/disable",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["enabled"], false);
+        assert_eq!(body["revision"], 2);
+        assert_eq!(body["warnings"].as_array().expect("warnings").len(), 1);
+
+        let (status, body) = harness
+            .call(
+                "POST",
+                "/api/v1/trust-anchors/center-ca/disable",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["revision"], 2);
+
+        let (status, body) = harness
+            .call(
+                "POST",
+                "/api/v1/trust-anchors/center-ca/enable",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                Some(json!({ "reason": "approved for rollout" })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["enabled"], true);
+        assert_eq!(body["revision"], 3);
+
+        // PUT 替换：把 hosts 改成空（service-wide）。
+        let mut replaced = anchor_body("center-ca", &pem, true, true);
+        replaced["hosts"] = json!([]);
+        let (status, body) = harness
+            .call(
+                "PUT",
+                "/api/v1/trust-anchors/center-ca",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                Some(replaced.clone()),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["scope"], "service-wide");
+        assert_eq!(body["revision"], 4);
+
+        let (status, body) = harness
+            .call(
+                "PUT",
+                "/api/v1/trust-anchors/center-ca",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                Some(replaced),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["revision"], 4);
+
+        let (status, body) = harness
+            .call(
+                "DELETE",
+                "/api/v1/trust-anchors/center-ca?reason=retired",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["deleted"], true);
+        assert_eq!(body["revision"], 5);
+        assert!(
+            body["warnings"]
+                .as_array()
+                .expect("warnings")
+                .iter()
+                .any(|warning| warning
+                    .as_str()
+                    .is_some_and(|text| text.contains("wist-center"))),
+            "deleting the last enabled anchor must warn: {body}"
+        );
+
+        let (status, body) = harness
+            .call(
+                "DELETE",
+                "/api/v1/trust-anchors/center-ca",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body["error"]["code"], "trust_anchor_not_found");
+    }
+
+    #[tokio::test]
+    async fn trust_anchor_validation_rejects_bad_material() {
+        let harness = Harness::new();
+        let ca_pem = self_signed_cert("CA", true, &[]);
+        let leaf_pem = self_signed_cert("leaf", false, &["center.internal"]);
+
+        let mut with_key = ca_pem.clone();
+        with_key.push_str("\n-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n");
+        let (status, body) = harness
+            .call(
+                "POST",
+                "/api/v1/trust-anchors",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                Some(anchor_body("leak", &with_key, true, true)),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["code"], "trust_anchor_private_key_rejected");
+
+        let (status, body) = harness
+            .call(
+                "POST",
+                "/api/v1/trust-anchors",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                Some(anchor_body("mismatch", &ca_pem, false, true)),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["code"], "trust_anchor_kind_mismatch");
+
+        let (status, body) = harness
+            .call(
+                "POST",
+                "/api/v1/trust-anchors",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                Some(anchor_body("junk", "not a pem", true, true)),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["code"], "trust_anchor_invalid_pem");
+
+        let (status, _) = harness
+            .call(
+                "POST",
+                "/api/v1/trust-anchors",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                Some(anchor_body("Bad_ID", &leaf_pem, false, true)),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let mut wildcard = anchor_body("wild", &leaf_pem, false, true);
+        wildcard["hosts"] = json!(["*.center.internal"]);
+        let (status, _) = harness
+            .call(
+                "POST",
+                "/api/v1/trust-anchors",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                Some(wildcard),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn trust_bundle_requires_signing_and_verifies_with_p384() {
+        let harness = Harness::new();
+        let pem = self_signed_cert("Test CA", true, &[]);
+        let (status, _) = harness
+            .call(
+                "POST",
+                "/api/v1/trust-anchors",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                Some(anchor_body("center-ca", &pem, true, true)),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED);
+
+        let (status, body) = harness
+            .call(
+                "GET",
+                "/api/v1/trust-bundle",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert_eq!(body["error"]["code"], "trust_bundle_signing_unavailable");
+
+        let harness = harness.with_trust_signing();
+        let (status, headers, bundle) = harness
+            .call_with_headers(
+                "GET",
+                "/api/v1/trust-bundle",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{bundle}");
+        let etag = headers
+            .get(header::ETAG)
+            .expect("etag")
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(etag, "\"t1\"");
+        assert_eq!(bundle["revision"], 1);
+        assert_eq!(bundle["anchors"].as_array().expect("anchors").len(), 1);
+        assert_eq!(bundle["signatures"][0]["alg"], "ecdsa-p384-sha384");
+
+        let public_hex = harness
+            .state
+            .trust
+            .as_ref()
+            .expect("trust")
+            .signing_public_hex()
+            .expect("signing public key")
+            .to_string();
+        let public = wist_auth::signing::decode_hex(&public_hex).expect("decode public key");
+        let verifier = wist_auth::signing::VerifierKey::ecdsa_p384(public).expect("verifier key");
+        let parsed: wist_auth::trust_bundle::TrustBundle =
+            serde_json::from_value(bundle.clone()).expect("parse bundle");
+        wist_auth::trust_bundle::verify_bundle(&parsed, &[verifier], 0)
+            .expect("bundle verifies with P-384");
+
+        let (status, _) = harness
+            .call_with_if_none_match("/api/v1/trust-bundle", PAGE_PASSWORD, &etag)
+            .await;
+        assert_eq!(status, StatusCode::NOT_MODIFIED);
+
+        let (status, headers, filtered) = harness
+            .call_with_headers(
+                "GET",
+                "/api/v1/trust-bundle?service=wist-center",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{filtered}");
+        assert_eq!(
+            headers.get(header::ETAG).unwrap().to_str().unwrap(),
+            "\"t1-wist-center\""
+        );
+        assert_eq!(filtered["anchors"].as_array().expect("anchors").len(), 1);
+
+        let (status, _, empty) = harness
+            .call_with_headers(
+                "GET",
+                "/api/v1/trust-bundle?service=other",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(empty["anchors"].as_array().expect("anchors").len(), 0);
+
+        let (status, body) = harness
+            .call(
+                "GET",
+                "/api/v1/trust-bundle?service=Bad!",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["code"], "invalid_service");
+
+        let (status, _, summary) = harness
+            .call_with_headers(
+                "GET",
+                "/api/v1/trust-bundle?format=summary",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{summary}");
+        assert_eq!(summary["revision"], 1);
+        assert_eq!(summary["issuer_key"]["kid"], "trust-bundle-1");
+        assert_eq!(summary["issuer_key"]["alg"], "ecdsa-p384-sha384");
+        assert!(summary["anchors"][0].get("pem").is_none());
+    }
+
+    #[tokio::test]
+    async fn trust_bundle_settings_toggle_embeds_root_signed_issuer_keys() {
+        let harness = Harness::new()
+            .with_peer("wist-center", "center.internal")
+            .with_signer()
+            .with_trust_signing()
+            .with_issuer_keys();
+        let pem = self_signed_cert("Test CA", true, &[]);
+        let (status, _) = harness
+            .call(
+                "POST",
+                "/api/v1/trust-anchors",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                Some(anchor_body("center-ca", &pem, true, true)),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED);
+
+        // 默认关闭：bundle 不带 keyset。
+        let (status, settings) = harness
+            .call(
+                "GET",
+                "/api/v1/trust-bundle/settings",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{settings}");
+        assert_eq!(settings["include_issuer_keys_in_bundle"], false);
+        assert_eq!(settings["issuer_keys_available"], true);
+        assert_eq!(settings["issuer_keys_generation"], 1);
+        let (_, bundle) = harness
+            .call(
+                "GET",
+                "/api/v1/trust-bundle",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                None,
+            )
+            .await;
+        assert!(
+            bundle.get("issuer_keys").is_none_or(Value::is_null),
+            "{bundle}"
+        );
+
+        // 打开开关：bundle 内嵌 root 签名的 keyset，summary 同步暴露。
+        let (status, updated) = harness
+            .call(
+                "PUT",
+                "/api/v1/trust-bundle/settings",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                Some(json!({"include_issuer_keys_in_bundle": true})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{updated}");
+        assert_eq!(updated["changed"], true);
+        assert_eq!(updated["include_issuer_keys_in_bundle"], true);
+
+        let (status, bundle) = harness
+            .call(
+                "GET",
+                "/api/v1/trust-bundle",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{bundle}");
+        assert_eq!(bundle["issuer_keys"]["generation"], 1);
+        assert_eq!(
+            bundle["issuer_keys"]["signatures"][0]["alg"],
+            "ecdsa-p384-sha384"
+        );
+
+        let (_, keys) = harness
+            .call(
+                "GET",
+                "/api/v1/issuer-keys",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                None,
+            )
+            .await;
+        let root_line = keys["root_public_key"].as_str().expect("root pub");
+        let (alg, hex) = root_line.split_once(':').expect("alg:hex");
+        let root_alg = wist_auth::signing::SignatureAlgorithm::parse(alg).expect("alg");
+        let root_key = wist_auth::signing::VerifierKey::new(
+            root_alg,
+            wist_auth::signing::decode_hex(hex).expect("hex"),
+        )
+        .expect("root verifier");
+        let parsed: wist_auth::trust_bundle::TrustBundle =
+            serde_json::from_value(bundle.clone()).expect("parse bundle");
+        let keyset = wist_auth::trust_bundle::verify_bundle_with_keysets(
+            &parsed,
+            &[root_key],
+            &[],
+            crate::trust::now_secs(),
+        )
+        .expect("verify bundle")
+        .expect("bundled keyset");
+        assert_eq!(keyset.generation, 1);
+
+        let (status, summary) = harness
+            .call(
+                "GET",
+                "/api/v1/trust-bundle?format=summary",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{summary}");
+        assert_eq!(summary["include_issuer_keys_in_bundle"], true);
+        assert_eq!(summary["issuer_keys"]["generation"], 1);
+        assert!(
+            summary["issuer_keys"]["keys"]
+                .as_array()
+                .is_some_and(|keys| !keys.is_empty())
+        );
+
+        // 关闭开关：bundle 回到旧格式。
+        let (status, off) = harness
+            .call(
+                "PUT",
+                "/api/v1/trust-bundle/settings",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                Some(json!({"include_issuer_keys_in_bundle": false})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{off}");
+        assert_eq!(off["changed"], true);
+        let (_, bundle) = harness
+            .call(
+                "GET",
+                "/api/v1/trust-bundle",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                None,
+            )
+            .await;
+        assert!(
+            bundle.get("issuer_keys").is_none_or(Value::is_null),
+            "{bundle}"
+        );
+
+        // peer 心跳上报的 bundle_issuer_keys 能力透传到列表。
+        harness
+            .state
+            .peers
+            .update_trust_push("wist-center", |item| {
+                item.bundle_issuer_keys = Some(true);
+            });
+        let (_, peers) = harness
+            .call(
+                "GET",
+                "/api/v1/peers",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                None,
+            )
+            .await;
+        let peer = peers["peers"]
+            .as_array()
+            .expect("peers")
+            .iter()
+            .find(|item| item["name"] == "wist-center")
+            .expect("wist-center");
+        assert_eq!(peer["trust_bundle"]["bundle_issuer_keys"], true);
+    }
+
+    #[tokio::test]
+    async fn enroll_trust_anchor_report_lands_as_disabled_candidate() {
+        let harness = Harness::new()
+            .with_peer("wist-center", "center.internal")
+            .with_signer();
+        let (status, ticket_body) = harness
+            .call(
+                "POST",
+                "/api/v1/peers/wist-center/enrollment-tickets",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{ticket_body}");
+        let token = ticket_body["ticket"].as_str().expect("ticket").to_string();
+        let leaf = self_signed_cert("center", false, &["center.internal"]);
+        let report = json!({ "kind": "leaf", "pem": leaf });
+        let uri = format!("/enroll/{token}/trust-anchors");
+
+        let (status, body) = harness
+            .call("POST", &uri, None, "127.0.0.1", Some(report.clone()))
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert_eq!(body["service"], "wist-center");
+        assert_eq!(body["hosts"], json!(["center.internal"]));
+        assert_eq!(body["enabled"], false);
+        assert_eq!(body["source"], "peer");
+        assert_eq!(body["revision"], 1);
+
+        let (status, body) = harness
+            .call("POST", &uri, None, "127.0.0.1", Some(report.clone()))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["created"], false);
+        assert_eq!(body["revision"], 1);
+
+        // 上报不消耗接入券。
+        let (status, _) = harness
+            .call(
+                "GET",
+                &format!("/enroll/{token}/peer"),
+                None,
+                "127.0.0.1",
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let wrong = self_signed_cert("center", false, &["other.internal"]);
+        let (status, body) = harness
+            .call(
+                "POST",
+                &uri,
+                None,
+                "127.0.0.1",
+                Some(json!({ "kind": "leaf", "pem": wrong })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"]["code"], "trust_anchor_host_unregistered");
+
+        // 不能借上报覆盖管理员手工登记的锚（即使 id 相同）。
+        let manual_ca = self_signed_cert("Manual CA", true, &[]);
+        let (status, _) = harness
+            .call(
+                "POST",
+                "/api/v1/trust-anchors",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                Some(anchor_body("manual-center", &manual_ca, true, true)),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let leaf = self_signed_cert("center", false, &["center.internal"]);
+        let (status, body) = harness
+            .call(
+                "POST",
+                &uri,
+                None,
+                "127.0.0.1",
+                Some(json!({ "id": "manual-center", "kind": "leaf", "pem": leaf })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["error"]["code"], "trust_anchor_scope_forbidden");
+
+        let (status, body) = harness
+            .call(
+                "POST",
+                "/enroll/unknown-ticket/trust-anchors",
+                None,
+                "127.0.0.1",
+                Some(report),
+            )
+            .await;
+        assert_eq!(status, StatusCode::GONE, "{body}");
+        assert_eq!(body["error"]["code"], "script_link_expired");
+    }
+
+    fn csr_pem(cn: &str) -> String {
+        use rcgen::{CertificateParams, DnType, KeyPair};
+        let mut params = CertificateParams::default();
+        params.distinguished_name.push(DnType::CommonName, cn);
+        let key = KeyPair::generate().expect("key");
+        params
+            .serialize_request(&key)
+            .expect("csr")
+            .pem()
+            .expect("pem")
+    }
+
+    #[tokio::test]
+    async fn issuer_keys_api_creates_activates_and_switches_enroll_public_key() {
+        let harness = Harness::new()
+            .with_peer("wist-center", "center.internal")
+            .with_signer()
+            .with_trust_signing()
+            .with_issuer_keys();
+        let (status, body) = harness
+            .call(
+                "GET",
+                "/api/v1/issuer-keys",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["generation"], 1);
+        assert_eq!(body["keys"].as_array().expect("keys").len(), 2);
+        assert!(
+            body["root_public_key"]
+                .as_str()
+                .expect("root pub")
+                .starts_with("ecdsa-p384-sha384:")
+        );
+
+        let (status, body) = harness
+            .call(
+                "POST",
+                "/api/v1/issuer-keys",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                Some(json!({"alg": "ecdsa-p384-sha384", "kid": "cred-p384-1"})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert_eq!(body["key"]["status"], "next");
+        assert_eq!(body["generation"], 2);
+        let public_line = body["key"]["public_key_line"]
+            .as_str()
+            .expect("public line")
+            .to_string();
+        assert!(public_line.starts_with("ecdsa-p384-sha384:"));
+
+        // peer 未上报支持 P-384 时不可激活。
+        let (status, body) = harness
+            .call(
+                "POST",
+                "/api/v1/issuer-keys/cred-p384-1/activate",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"]["code"], "issuer_key_alg_unsupported_by_peer");
+        harness
+            .state
+            .peers
+            .update_trust_push("wist-center", |item| {
+                item.supported_algs = vec!["ed25519".to_string(), "ecdsa-p384-sha384".to_string()];
+            });
+        let (status, body) = harness
+            .call(
+                "POST",
+                "/api/v1/issuer-keys/cred-p384-1/activate",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["key"]["status"], "active");
+        assert_eq!(body["generation"], 3);
+        let (_, list) = harness
+            .call(
+                "GET",
+                "/api/v1/issuer-keys",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                None,
+            )
+            .await;
+        let legacy = list["keys"]
+            .as_array()
+            .expect("keys")
+            .iter()
+            .find(|key| key["kid"] == "legacy-1")
+            .expect("legacy key");
+        assert_eq!(legacy["status"], "retired");
+
+        let (status, body) = harness
+            .call(
+                "POST",
+                "/api/v1/issuer-keys/cred-p384-1/retire",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+
+        // 接入包下发当前 active 公钥（P-384 行）与 root 公钥。
+        let (status, ticket) = harness
+            .call(
+                "POST",
+                "/api/v1/peers/wist-center/enrollment-tickets",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{ticket}");
+        let token = ticket["ticket"].as_str().expect("ticket");
+        let (status, bundle) = harness
+            .call(
+                "GET",
+                &format!("/enroll/{token}/bundle"),
+                None,
+                "127.0.0.1",
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{bundle}");
+        assert_eq!(bundle["issuer_signing_pub"], public_line);
+        assert!(
+            bundle["issuer_root_pub"]
+                .as_str()
+                .expect("issuer root pub")
+                .starts_with("ecdsa-p384-sha384:")
+        );
+        let (status, script) = harness
+            .call_text(
+                "GET",
+                &format!("/enroll/{token}/join.sh"),
+                None,
+                "127.0.0.1",
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{script}");
+        assert!(script.contains("ISSUER_ROOT_PUB_LINE='ecdsa-p384-sha384:"));
+        assert!(script.contains(&format!("ISSUER_PUB_LINE='{public_line}'")));
+    }
+
+    #[tokio::test]
+    async fn issuer_keys_api_exposes_and_distributes_multiple_roots() {
+        let harness = Harness::new()
+            .with_peer("wist-center", "center.internal")
+            .with_signer()
+            .with_trust_signing()
+            .with_two_issuer_roots();
+        let (status, keys) = harness
+            .call(
+                "GET",
+                "/api/v1/issuer-keys",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{keys}");
+        assert_eq!(
+            keys["root_public_key"]
+                .as_str()
+                .expect("root pub")
+                .lines()
+                .count(),
+            2
+        );
+        assert_eq!(
+            keys["root_public_keys"]
+                .as_array()
+                .expect("root pub array")
+                .len(),
+            2
+        );
+
+        let (status, ticket) = harness
+            .call(
+                "POST",
+                "/api/v1/peers/wist-center/enrollment-tickets",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{ticket}");
+        let token = ticket["ticket"].as_str().expect("ticket");
+        let (status, bundle) = harness
+            .call(
+                "GET",
+                &format!("/enroll/{token}/bundle"),
+                None,
+                "127.0.0.1",
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{bundle}");
+        let root_pub = bundle["issuer_root_pub"].as_str().expect("issuer root pub");
+        assert_eq!(root_pub.lines().count(), 2);
+        assert!(
+            root_pub
+                .lines()
+                .all(|line| line.starts_with("ecdsa-p384-sha384:"))
+        );
+        let (status, script) = harness
+            .call_text(
+                "GET",
+                &format!("/enroll/{token}/join.sh"),
+                None,
+                "127.0.0.1",
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{script}");
+        assert!(script.contains("ISSUER_ROOT_PUB_LINE='ecdsa-p384-sha384:"));
+        assert!(script.contains(&root_pub));
+    }
+
+    #[tokio::test]
+    async fn trust_bundle_key_rotation_requires_peer_ack_and_switches_bundle_signer() {
+        let harness = Harness::new()
+            .with_peer("wist-center", "center.internal")
+            .with_signer()
+            .with_trust_signing()
+            .with_issuer_keys();
+
+        // trust-bundle 只允许 P-384。
+        let (status, body) = harness
+            .call(
+                "POST",
+                "/api/v1/issuer-keys",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                Some(json!({
+                    "alg": "ed25519",
+                    "purpose": "trust-bundle",
+                    "kid": "trust-ed"
+                })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["code"], "issuer_key_invalid");
+
+        let (status, body) = harness
+            .call(
+                "POST",
+                "/api/v1/issuer-keys",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                Some(json!({
+                    "alg": "ecdsa-p384-sha384",
+                    "purpose": "trust-bundle",
+                    "kid": "trust-bundle-2"
+                })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert_eq!(body["generation"], 2);
+        assert_eq!(body["key"]["purpose"][0], "trust-bundle");
+        assert_eq!(body["key"]["status"], "next");
+        let new_public_line = body["key"]["public_key_line"]
+            .as_str()
+            .expect("public line")
+            .to_string();
+
+        harness
+            .state
+            .peers
+            .update_trust_push("wist-center", |item| {
+                item.supported_algs = vec!["ecdsa-p384-sha384".to_string()];
+            });
+        // peer 还没确认含新 next 钥的 keyset 时不可激活。
+        let (status, body) = harness
+            .call(
+                "POST",
+                "/api/v1/issuer-keys/trust-bundle-2/activate",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(
+            body["error"]["code"],
+            "issuer_keys_generation_not_acknowledged"
+        );
+        assert_eq!(body["error"]["fields"]["generation"], "2");
+
+        harness
+            .state
+            .peers
+            .update_trust_push("wist-center", |item| {
+                item.issuer_keys_generation = Some(2);
+            });
+        let (status, body) = harness
+            .call(
+                "POST",
+                "/api/v1/issuer-keys/trust-bundle-2/activate",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["key"]["status"], "active");
+        assert_eq!(body["generation"], 3);
+
+        let (_, list) = harness
+            .call(
+                "GET",
+                "/api/v1/issuer-keys",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                None,
+            )
+            .await;
+        let old = list["keys"]
+            .as_array()
+            .expect("keys")
+            .iter()
+            .find(|key| key["kid"] == "trust-bundle-1")
+            .expect("old trust key");
+        assert_eq!(old["status"], "retired");
+
+        // bundle signing 钥已热切换且 revision 已 bump；新 bundle 由新钥签并可验。
+        let (status, bundle) = harness
+            .call(
+                "GET",
+                "/api/v1/trust-bundle",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{bundle}");
+        assert_eq!(bundle["revision"], 1);
+        assert_eq!(bundle["signatures"][0]["kid"], "trust-bundle-2");
+        let parsed: wist_auth::trust_bundle::TrustBundle =
+            serde_json::from_value(bundle).expect("parse bundle");
+        let public_hex = new_public_line.split_once(':').expect("alg:hex").1;
+        let verifier = wist_auth::signing::VerifierKey::ecdsa_p384(
+            wist_auth::signing::decode_hex(public_hex).expect("hex"),
+        )
+        .expect("verifier");
+        wist_auth::trust_bundle::verify_bundle(&parsed, &[verifier], 0)
+            .expect("bundle verifies with the new trust-bundle key");
+    }
+
+    #[tokio::test]
+    async fn rotate_issuer_root_succeeds_and_locks_to_new_root() {
+        let harness = Harness::new().with_trust_signing().with_issuer_keys();
+        let (status, body) = harness
+            .call(
+                "POST",
+                "/api/v1/issuer-keys/rotate-root",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                Some(json!({"kid": "root-2", "timeout_seconds": 5})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["rotated"], true);
+        assert_eq!(body["kid"], "root-2");
+        assert_eq!(body["generation"], 3);
+        assert_eq!(body["roots"].as_array().expect("roots").len(), 1);
+        assert_eq!(body["removed_roots"], json!(["root-1"]));
+
+        let (_, keys) = harness
+            .call(
+                "GET",
+                "/api/v1/issuer-keys",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                None,
+            )
+            .await;
+        assert_eq!(
+            keys["root_public_keys"]
+                .as_array()
+                .expect("root public keys")
+                .len(),
+            1
+        );
+        assert!(keys["root_rotation_pending"].is_null());
+        assert_eq!(keys["roots"].as_array().expect("keyset roots").len(), 1);
+        assert_eq!(keys["signatures"].as_array().expect("signatures").len(), 1);
+        let records = keys["root_rotations"].as_array().expect("rotation records");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["status"], "completed");
+        assert_eq!(records[0]["trigger"], "manual");
+        assert_eq!(records[0]["kid"], "root-2");
+        assert_eq!(records[0]["generation"], 3);
+        assert_eq!(records[0]["removed_roots"], json!(["root-1"]));
+        assert_eq!(records[0]["active_roots"], json!(["root-2"]));
+        assert!(
+            records[0]["operator"]
+                .as_str()
+                .expect("operator")
+                .starts_with("admin:")
+        );
+    }
+
+    #[tokio::test]
+    async fn rotate_issuer_root_requires_peer_capability_and_resumes_after_timeout() {
+        let harness = Harness::new()
+            .with_peer("wist-center", "center.internal")
+            .with_trust_signing()
+            .with_issuer_keys();
+        let (status, body) = harness
+            .call(
+                "POST",
+                "/api/v1/issuer-keys/rotate-root",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                Some(json!({"kid": "root-2", "timeout_seconds": 1})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"]["code"], "root_rotation_unsupported_by_peer");
+        assert_eq!(body["error"]["fields"]["peers"], "wist-center");
+
+        harness
+            .state
+            .peers
+            .update_trust_push("wist-center", |item| {
+                item.root_rotation = Some(true);
+            });
+        let (status, body) = harness
+            .call(
+                "POST",
+                "/api/v1/issuer-keys/rotate-root",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                Some(json!({"kid": "root-2", "timeout_seconds": 1})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"]["code"], "root_rotation_timeout");
+        assert_eq!(body["error"]["fields"]["phase"], "prepare");
+        assert_eq!(body["error"]["fields"]["generation"], "2");
+        assert_eq!(body["error"]["fields"]["kid"], "root-2");
+        assert_eq!(body["error"]["fields"]["peers"], "wist-center");
+
+        // peer 确认双签 keyset（gen2）后重试：进入 finalize 阶段并等待 gen3。
+        harness
+            .state
+            .peers
+            .update_trust_push("wist-center", |item| {
+                item.issuer_keys_generation = Some(2);
+            });
+        let (status, body) = harness
+            .call(
+                "POST",
+                "/api/v1/issuer-keys/rotate-root",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                Some(json!({"timeout_seconds": 1})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"]["code"], "root_rotation_timeout");
+        assert_eq!(body["error"]["fields"]["phase"], "finalize");
+        assert_eq!(body["error"]["fields"]["generation"], "3");
+        assert_eq!(body["error"]["fields"]["kid"], "root-2");
+
+        // peer 未确认 gen3 时重试：已是 finalizing，错误阶段必须报 finalize 而不是 prepare。
+        let (status, body) = harness
+            .call(
+                "POST",
+                "/api/v1/issuer-keys/rotate-root",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                Some(json!({"timeout_seconds": 1})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"]["code"], "root_rotation_timeout");
+        assert_eq!(body["error"]["fields"]["phase"], "finalize");
+        assert_eq!(body["error"]["fields"]["generation"], "3");
+
+        harness
+            .state
+            .peers
+            .update_trust_push("wist-center", |item| {
+                item.issuer_keys_generation = Some(3);
+            });
+        let (status, body) = harness
+            .call(
+                "POST",
+                "/api/v1/issuer-keys/rotate-root",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                Some(json!({"timeout_seconds": 5})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["rotated"], true);
+        assert_eq!(body["kid"], "root-2");
+        assert_eq!(body["generation"], 3);
+        let (_, keys) = harness
+            .call(
+                "GET",
+                "/api/v1/issuer-keys",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                None,
+            )
+            .await;
+        assert!(keys["root_rotation_pending"].is_null());
+        assert_eq!(
+            keys["root_public_keys"]
+                .as_array()
+                .expect("root public keys")
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn scheduled_root_rotation_sets_baseline_waits_and_resumes_after_timeout() {
+        use crate::issuer_root_rotation::{SchedulerStep, scheduler_tick};
+
+        let harness = Harness::new()
+            .with_peer("wist-center", "center.internal")
+            .with_trust_signing()
+            .with_issuer_keys_rotate_days(7);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_secs() as i64;
+        let day = 86_400i64;
+
+        // 首次 tick 只建立基线，不轮换。
+        let step = scheduler_tick(&harness.state, Duration::from_secs(1), now).await;
+        assert_eq!(step, SchedulerStep::Baseline(now));
+        let (_, keys) = harness
+            .call(
+                "GET",
+                "/api/v1/issuer-keys",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                None,
+            )
+            .await;
+        assert_eq!(keys["root_rotation_phase"], "idle");
+        assert_eq!(keys["root_rotation_interval_days"], 7);
+        assert_eq!(keys["last_root_rotated_at"], now);
+        assert_eq!(keys["next_root_rotation_at"], now + 7 * day);
+        assert!(keys["root_rotation_pending"].is_null());
+        assert!(keys["root_rotation_last_error"].is_null());
+        assert_eq!(keys["generation"], 1);
+
+        // 未到期不动作。
+        let step = scheduler_tick(&harness.state, Duration::from_secs(1), now + 7 * day - 1).await;
+        assert_eq!(step, SchedulerStep::NotDue);
+
+        // 到期但 peer 尚未上报能力：拒绝开始，错误可观察。
+        let due = now + 7 * day;
+        let step = scheduler_tick(&harness.state, Duration::from_secs(1), due).await;
+        assert_eq!(
+            step,
+            SchedulerStep::Unsupported(vec!["wist-center".to_string()])
+        );
+        let (_, keys) = harness
+            .call(
+                "GET",
+                "/api/v1/issuer-keys",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                None,
+            )
+            .await;
+        assert_eq!(keys["generation"], 1);
+        assert!(keys["root_rotation_pending"].is_null());
+        assert!(
+            keys["root_rotation_last_error"]
+                .as_str()
+                .expect("error")
+                .contains("root_rotation")
+        );
+
+        // 开启能力但 peer 未确认双签 keyset：tick 超时保留 pending，phase=preparing。
+        harness
+            .state
+            .peers
+            .update_trust_push("wist-center", |item| {
+                item.root_rotation = Some(true);
+            });
+        let step = scheduler_tick(&harness.state, Duration::from_millis(0), due).await;
+        assert!(matches!(step, SchedulerStep::Failed(_)), "{step:?}");
+        let (_, keys) = harness
+            .call(
+                "GET",
+                "/api/v1/issuer-keys",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                None,
+            )
+            .await;
+        assert_eq!(keys["generation"], 2);
+        assert_eq!(keys["root_rotation_phase"], "preparing");
+        assert!(keys["root_rotation_pending"].is_string());
+        assert_eq!(keys["last_root_rotated_at"], now);
+        assert!(
+            keys["root_rotation_last_error"]
+                .as_str()
+                .expect("error")
+                .contains("phase prepare")
+        );
+
+        // peer 确认 gen2：下一 tick 续跑 finalize，但 gen3 未确认仍超时，phase=finalizing。
+        harness
+            .state
+            .peers
+            .update_trust_push("wist-center", |item| {
+                item.issuer_keys_generation = Some(2);
+            });
+        let step = scheduler_tick(&harness.state, Duration::from_millis(0), due).await;
+        assert!(matches!(step, SchedulerStep::Failed(_)), "{step:?}");
+        let (_, keys) = harness
+            .call(
+                "GET",
+                "/api/v1/issuer-keys",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                None,
+            )
+            .await;
+        assert_eq!(keys["generation"], 3);
+        assert_eq!(keys["root_rotation_phase"], "finalizing");
+        assert_eq!(keys["root_public_keys"].as_array().expect("roots").len(), 1);
+        assert!(
+            keys["root_rotation_last_error"]
+                .as_str()
+                .expect("error")
+                .contains("phase finalize")
+        );
+
+        // peer 确认 gen3：续跑收尾，清 pending、清错误、推进 last_root_rotated_at。
+        harness
+            .state
+            .peers
+            .update_trust_push("wist-center", |item| {
+                item.issuer_keys_generation = Some(3);
+            });
+        let step = scheduler_tick(&harness.state, Duration::from_secs(1), due).await;
+        let SchedulerStep::Rotated { kid, generation } = step else {
+            panic!("expected rotation, got {step:?}");
+        };
+        assert!(kid.starts_with("root-"));
+        assert_eq!(generation, 3);
+        let (_, keys) = harness
+            .call(
+                "GET",
+                "/api/v1/issuer-keys",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                None,
+            )
+            .await;
+        assert_eq!(keys["root_rotation_phase"], "idle");
+        assert!(keys["root_rotation_pending"].is_null());
+        assert!(keys["root_rotation_last_error"].is_null());
+        let rotated_at = keys["last_root_rotated_at"].as_i64().expect("rotated at");
+        assert!(rotated_at >= now);
+        assert_eq!(keys["next_root_rotation_at"], rotated_at + 7 * day);
+        assert_eq!(keys["root_rotation_interval_days"], 7);
+        assert_eq!(keys["generation"], 3);
+        assert_eq!(keys["roots"].as_array().expect("keyset roots").len(), 1);
+        let records = keys["root_rotations"].as_array().expect("rotation records");
+        assert_eq!(records[0]["status"], "completed");
+        assert_eq!(records[0]["trigger"], "scheduled");
+        assert!(records[0]["operator"].is_null());
+        assert_eq!(records[0]["kid"], kid);
+        assert!(records.len() >= 2, "failed attempts should be recorded too");
+    }
+
+    #[tokio::test]
+    async fn scheduled_root_rotation_is_disabled_when_interval_is_zero() {
+        use crate::issuer_root_rotation::{SchedulerStep, scheduler_tick};
+
+        let harness = Harness::new().with_issuer_keys();
+        let step = scheduler_tick(&harness.state, Duration::from_secs(1), 1_800_000_000).await;
+        assert_eq!(step, SchedulerStep::Disabled);
+        let (_, keys) = harness
+            .call(
+                "GET",
+                "/api/v1/issuer-keys",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                None,
+            )
+            .await;
+        assert_eq!(keys["root_rotation_interval_days"], 0);
+        assert!(keys["last_root_rotated_at"].is_null());
+        assert!(keys["next_root_rotation_at"].is_null());
+    }
+
+    #[tokio::test]
+    async fn rotate_trust_bundle_endpoint_creates_waits_and_activates_in_one_call() {
+        let harness = Harness::new().with_trust_signing().with_issuer_keys();
+        let (status, body) = harness
+            .call(
+                "POST",
+                "/api/v1/issuer-keys/rotate-trust-bundle",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                Some(json!({"kid": "trust-bundle-2", "timeout_seconds": 5})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["rotated"], true);
+        assert_eq!(body["key"]["kid"], "trust-bundle-2");
+        assert_eq!(body["key"]["status"], "active");
+        assert_eq!(body["key"]["purpose"][0], "trust-bundle");
+        assert_eq!(body["generation"], 3);
+
+        let (_, list) = harness
+            .call(
+                "GET",
+                "/api/v1/issuer-keys",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                None,
+            )
+            .await;
+        let old = list["keys"]
+            .as_array()
+            .expect("keys")
+            .iter()
+            .find(|key| key["kid"] == "trust-bundle-1")
+            .expect("old trust key");
+        assert_eq!(old["status"], "retired");
+        let (status, bundle) = harness
+            .call(
+                "GET",
+                "/api/v1/trust-bundle",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{bundle}");
+        assert_eq!(bundle["signatures"][0]["kid"], "trust-bundle-2");
+    }
+
+    #[tokio::test]
+    async fn rotate_trust_bundle_endpoint_times_out_then_reuses_next_key_on_retry() {
+        let harness = Harness::new()
+            .with_peer("wist-center", "center.internal")
+            .with_trust_signing()
+            .with_issuer_keys();
+        let (status, body) = harness
+            .call(
+                "POST",
+                "/api/v1/issuer-keys/rotate-trust-bundle",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                Some(json!({"kid": "trust-bundle-2", "timeout_seconds": 1})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"]["code"], "issuer_key_rotation_timeout");
+        assert_eq!(body["error"]["fields"]["kid"], "trust-bundle-2");
+        assert_eq!(body["error"]["fields"]["generation"], "2");
+        assert_eq!(body["error"]["fields"]["peers"], "wist-center");
+
+        harness
+            .state
+            .peers
+            .update_trust_push("wist-center", |item| {
+                item.issuer_keys_generation = Some(2);
+            });
+        let (status, body) = harness
+            .call(
+                "POST",
+                "/api/v1/issuer-keys/rotate-trust-bundle",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                Some(json!({"kid": "trust-bundle-2", "timeout_seconds": 5})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["key"]["kid"], "trust-bundle-2");
+        assert_eq!(body["generation"], 3);
+        let (_, list) = harness
+            .call(
+                "GET",
+                "/api/v1/issuer-keys",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                None,
+            )
+            .await;
+        let matches = list["keys"]
+            .as_array()
+            .expect("keys")
+            .iter()
+            .filter(|key| key["kid"] == "trust-bundle-2")
+            .count();
+        assert_eq!(
+            matches, 1,
+            "retry must reuse the next key, not duplicate it"
+        );
+    }
+
+    #[tokio::test]
+    async fn join_script_embeds_trust_bundle_public_key() {
+        let harness = Harness::new()
+            .with_peer("wist-center", "center.internal")
+            .with_signer()
+            .with_trust_signing();
+        let (status, ticket_body) = harness
+            .call(
+                "POST",
+                "/api/v1/peers/wist-center/enrollment-tickets",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{ticket_body}");
+        let token = ticket_body["ticket"].as_str().expect("ticket");
+        let (status, script) = harness
+            .call_text(
+                "GET",
+                &format!("/enroll/{token}/join.sh"),
+                None,
+                "127.0.0.1",
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{script}");
+        assert!(
+            script.contains("TRUST_BUNDLE_PUB_LINE='ecdsa-p384-sha384:"),
+            "join.sh must embed the trust bundle public key line: {script}"
+        );
+        assert!(script.contains("trust-bundle-signing.pub"));
+        assert!(!script.contains("__TRUST_BUNDLE_SIGNING_PUB__"));
+    }
+
+    #[tokio::test]
+    async fn enrollment_registers_issued_certificate_as_disabled_candidate() {
+        let harness = Harness::new()
+            .with_peer("wist-center", "center.internal")
+            .with_signer();
+        let (status, ticket_body) = harness
+            .call(
+                "POST",
+                "/api/v1/peers/wist-center/enrollment-tickets",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{ticket_body}");
+        let token = ticket_body["ticket"].as_str().expect("ticket");
+        let (status, body) = harness
+            .call(
+                "POST",
+                &format!("/enroll/{token}/certificate"),
+                None,
+                "127.0.0.1",
+                Some(json!({
+                    "certificate_signing_request": csr_pem("center.internal"),
+                    "host": "center.internal",
+                    "endpoint": "https://center.internal:19443/api/v1/internal/credentials",
+                    "roles": ["read"]
+                })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (status, body) = harness
+            .call(
+                "GET",
+                "/api/v1/trust-anchors",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let anchors = body["anchors"].as_array().expect("anchors");
+        let candidate = anchors
+            .iter()
+            .find(|anchor| anchor["service"] == "wist-center")
+            .expect("candidate anchor");
+        assert_eq!(candidate["id"], "peer-wist-center");
+        assert_eq!(candidate["kind"], "leaf");
+        assert_eq!(candidate["enabled"], false);
+        assert_eq!(candidate["source"], "peer");
+        assert_eq!(candidate["hosts"], json!(["center.internal"]));
     }
 
     /// 临时目录：不引第三方 crate。

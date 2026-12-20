@@ -2,12 +2,14 @@
 
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
+use serde_json::Value;
 use wist_cred::api::{self, AppState};
-use wist_cred::config::Config;
+use wist_cred::config::{Config, SigningKey};
+use wist_cred::issuer_keys::{IssuerKeyService, TrustKeyInfo};
 use wist_cred::peers::{Health, PeerRegistry};
 use wist_cred::push::Pusher;
 use wist_cred::store::Store;
@@ -50,15 +52,44 @@ async fn main() -> anyhow::Result<()> {
 
     let boarding = wist_cred::onboarding::TicketStore::new(config.onboarding.script_ttl_seconds);
 
+    // 授权记录签名钥槽位：keyset 激活时热切换，Pusher 持有同一槽位。
+    let signer_slot: Arc<RwLock<Option<Arc<SigningKey>>>> =
+        Arc::new(RwLock::new(config.issue.signing_key.clone().map(Arc::new)));
+
+    // 信任锚 + trust bundle 签名钥。未配签名钥时锚管理 API 仍可用，只有
+    // bundle 生成/下发返回 503 trust_bundle_signing_unavailable。
+    let bundle_signing = match &config.trust.signing_key {
+        Some(key_config) => Some(
+            wist_cred::trust::BundleSigningKey::load(key_config)
+                .context("load trust bundle signing key")?,
+        ),
+        None => None,
+    };
+    let trust_key_info = bundle_signing.as_ref().map(|key| TrustKeyInfo {
+        kid: key.kid().to_string(),
+        alg: key.alg(),
+        public_key: key.public_hex().to_string(),
+    });
+    // trust-bundle 签名钥槽：keyset 激活时热切换，TrustService 持有同一槽位。
+    let bundle_signer_slot: Arc<RwLock<Option<Arc<wist_cred::trust::BundleSigningKey>>>> =
+        Arc::new(RwLock::new(bundle_signing.map(Arc::new)));
+    let issuer_keys = IssuerKeyService::open(
+        &config.issue,
+        trust_key_info,
+        signer_slot.clone(),
+        bundle_signer_slot.clone(),
+    )
+    .context("open issuer keyset")?;
+
     // 推送客户端：一套身份（cred-client）+ 一个信任锚（CA-S），所有认证系统共用。
     let push = match &config.push {
         Some(push) => Some(Arc::new(
-            Pusher::new(
+            Pusher::new_with_signer_slot(
                 &push.client_cert,
                 &push.client_key,
                 &push.ca,
                 Duration::from_secs(push.timeout_seconds),
-                config.issue.signing_key.clone(),
+                signer_slot.clone(),
             )
             .context("build push client (mutual TLS)")?,
         )),
@@ -74,9 +105,62 @@ async fn main() -> anyhow::Result<()> {
         _ => None,
     };
 
+    let trust = Arc::new(
+        wist_cred::trust::TrustService::open_with_signer_slot_and_settings(
+            config.trust.store_path.clone(),
+            bundle_signer_slot,
+            config.trust.expiry_warn_days,
+            config.trust.include_issuer_keys_in_bundle,
+            issuer_keys.clone(),
+        )
+        .with_context(|| {
+            format!(
+                "open trust anchor store {}",
+                config.trust.store_path.display()
+            )
+        })?,
+    );
+    // cred 自己签发的 CA（CA-S）自动登记为候选锚，管理员确认 scope 后再启用。
+    if let Some(ca_cert) = &config.onboarding.ca_cert {
+        match std::fs::read_to_string(ca_cert) {
+            Ok(pem) => {
+                let input = wist_cred::trust::AnchorInput {
+                    id: "cred-ca-s".to_string(),
+                    kind: wist_auth::trust_bundle::AnchorKind::Ca,
+                    service: "cred".to_string(),
+                    hosts: Vec::new(),
+                    pem,
+                    enabled: false,
+                };
+                match trust.upsert_candidate(
+                    "cred-ca-s",
+                    input,
+                    wist_auth::trust_bundle::AnchorSource::CredIssued,
+                    "cred-bootstrap",
+                ) {
+                    Ok(mutation) if mutation.created => {
+                        log::info!(
+                            "trust anchor candidate registered: id=cred-ca-s revision={}",
+                            mutation.revision
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(error) => log::warn!(
+                        "could not register onboarding CA {} as trust candidate: {error}",
+                        ca_cert.display()
+                    ),
+                }
+            }
+            Err(error) => log::warn!(
+                "onboarding.ca_cert {} is unreadable: {error}",
+                ca_cert.display()
+            ),
+        }
+    }
+
     let peer_count = peers.list().len();
     log::info!(
-        "wist-cred starting: listen={} mode={:?} storage={} peers={} push={} peer_signing={} record_signing={} heartbeat={}s",
+        "wist-cred starting: listen={} mode={:?} storage={} peers={} push={} peer_signing={} record_signing={} trust_anchors={} bundle_signing={} heartbeat={}s",
         config.server.listen_addr,
         config.server.mode,
         config.storage.path.display(),
@@ -84,6 +168,8 @@ async fn main() -> anyhow::Result<()> {
         push.is_some(),
         signer.is_some(),
         config.issue.signing_key.is_some(),
+        trust.list().2.len(),
+        trust.signing_public_hex().is_some(),
         config.onboarding.heartbeat_seconds
     );
     if push.is_some() && config.issue.signing_key.is_none() {
@@ -116,6 +202,33 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
+    let state = AppState {
+        config: Arc::new(config.clone()),
+        store: Arc::new(store),
+        push: push.clone(),
+        boarding: Arc::new(boarding),
+        signer: signer.map(Arc::new),
+        peers: peers.clone(),
+        trust: Some(trust.clone()),
+        issuer_keys: issuer_keys.clone(),
+    };
+
+    // issuer root 自动轮换：cred 内置定时任务（`issuer_root_rotate_days > 0` 时启用）。
+    if let Some(service) = issuer_keys.as_ref()
+        && service.root_rotation_interval_days() > 0
+    {
+        let scheduler_state = state.clone();
+        let tick = Duration::from_secs(wist_cred::issuer_root_rotation::SCHEDULER_TICK_SECONDS);
+        tokio::spawn(async move {
+            wist_cred::issuer_root_rotation::run(scheduler_state, tick).await;
+        });
+        log::info!(
+            "issuer root auto-rotation enabled: interval_days={} tick={}s",
+            service.root_rotation_interval_days(),
+            wist_cred::issuer_root_rotation::SCHEDULER_TICK_SECONDS
+        );
+    }
+
     // 心跳：只有配了推送客户端（有 mTLS 身份）才有意义 ——
     // 「能握手」比「能 ping 通」有意义得多，证书过期/链不对/时间偏都会在这里暴露。
     if let (Some(pusher), 1..) = (push.clone(), config.onboarding.heartbeat_seconds) {
@@ -128,14 +241,23 @@ async fn main() -> anyhow::Result<()> {
         log::warn!("heartbeat is enabled but [push] is not configured; skipping probes");
     }
 
-    let state = AppState {
-        config: Arc::new(config.clone()),
-        store: Arc::new(store),
-        push,
-        boarding: Arc::new(boarding),
-        signer: signer.map(Arc::new),
-        peers,
-    };
+    // trust bundle 推送：revision 变化立即推，失败退避重试；未配推送客户端时跳过。
+    if let Some(pusher) = push.clone() {
+        let peer_registry = peers.clone();
+        let trust_for_push = trust.clone();
+        let issuer_keys_for_push = issuer_keys.clone();
+        tokio::spawn(async move {
+            wist_cred::trust_push::run(
+                pusher,
+                peer_registry,
+                trust_for_push,
+                issuer_keys_for_push,
+                5,
+            )
+            .await;
+        });
+    }
+
     let app = api::router(state);
 
     let listener = tokio::net::TcpListener::bind(&config.server.listen_addr)
@@ -177,8 +299,8 @@ async fn heartbeat_loop(pusher: Arc<Pusher>, peers: Arc<PeerRegistry>, seconds: 
             let still_current = |peers: &PeerRegistry| {
                 peers.get(&peer.name).and_then(|item| item.probe_url()) == Some(url.clone())
             };
-            match pusher.probe(&url).await {
-                Ok(latency_ms) => {
+            match pusher.probe_health(&url).await {
+                Ok((latency_ms, health)) => {
                     if !still_current(&peers) {
                         log::debug!("skip stale heartbeat for {} ({url} changed)", peer.name);
                         continue;
@@ -189,6 +311,26 @@ async fn heartbeat_loop(pusher: Arc<Pusher>, peers: Arc<PeerRegistry>, seconds: 
                             "auth system {} is reachable again ({url}, {latency_ms}ms)",
                             peer.name
                         );
+                    }
+                    if let Some(health) = health {
+                        let algs: Vec<String> = health
+                            .get("supported_sig_algs")
+                            .and_then(Value::as_array)
+                            .map(|items| {
+                                items
+                                    .iter()
+                                    .filter_map(|value| value.as_str().map(str::to_string))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let bundle_issuer_keys =
+                            health.get("bundle_issuer_keys").and_then(Value::as_bool);
+                        let root_rotation = health.get("root_rotation").and_then(Value::as_bool);
+                        peers.update_trust_push(&peer.name, |item| {
+                            item.supported_algs = algs;
+                            item.bundle_issuer_keys = bundle_issuer_keys;
+                            item.root_rotation = root_rotation;
+                        });
                     }
                     peers.set_health(
                         &peer.name,
@@ -207,6 +349,12 @@ async fn heartbeat_loop(pusher: Arc<Pusher>, peers: Arc<PeerRegistry>, seconds: 
                     if previous.is_up() || matches!(previous, Health::Unknown) {
                         log::warn!("auth system {} is unreachable: {detail}", peer.name);
                     }
+                    peers.update_trust_push(&peer.name, |item| {
+                        // 不可达时清空能力上报：避免拿旧的 supported_algs 去批准密钥切算法。
+                        item.supported_algs.clear();
+                        item.bundle_issuer_keys = None;
+                        item.root_rotation = None;
+                    });
                     peers.set_health(
                         &peer.name,
                         Health::Down {

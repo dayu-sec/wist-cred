@@ -26,6 +26,7 @@
 
 use std::fmt;
 use std::path::Path;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
@@ -33,6 +34,7 @@ use orion_error::reason::{ErrorCategory, ErrorIdentityProvider};
 use reqwest::{Certificate, Client, Identity};
 use serde_json::{Value, json};
 use wist_auth::credential::CredentialEntry;
+use wist_auth::signing::SignatureAlgorithm;
 
 use crate::config::SigningKey;
 use crate::store::CredentialRecord;
@@ -185,7 +187,8 @@ pub struct Pusher {
     client: Client,
     timeout: Duration,
     /// 授权记录的签发钥：有它就签名，`None` 则下游开了 `require_signature` 会拒收。
-    signing: Option<SigningKey>,
+    /// 用共享槽位以支持 keyset 激活时热切换（新旧身份）。
+    signing: Arc<RwLock<Option<Arc<SigningKey>>>>,
 }
 
 impl Pusher {
@@ -196,6 +199,18 @@ impl Pusher {
         ca: &Path,
         timeout: Duration,
         signing: Option<SigningKey>,
+    ) -> anyhow::Result<Self> {
+        let slot = Arc::new(RwLock::new(signing.map(Arc::new)));
+        Self::new_with_signer_slot(client_cert, client_key, ca, timeout, slot)
+    }
+
+    /// 用外部共享的签名钥槽位构造（keyset 激活后由宿主写入新钥）。
+    pub fn new_with_signer_slot(
+        client_cert: &Path,
+        client_key: &Path,
+        ca: &Path,
+        timeout: Duration,
+        signer: Arc<RwLock<Option<Arc<SigningKey>>>>,
     ) -> anyhow::Result<Self> {
         let anchor =
             std::fs::read(ca).with_context(|| format!("read trust anchor {}", ca.display()))?;
@@ -225,8 +240,12 @@ impl Pusher {
         Ok(Self {
             client,
             timeout,
-            signing,
+            signing: signer,
         })
+    }
+
+    pub fn signing_slot(&self) -> Arc<RwLock<Option<Arc<SigningKey>>>> {
+        self.signing.clone()
     }
 
     /// 把本地记录折成可签名的形状（与验证方 `CredentialEntry` 同构）。
@@ -242,21 +261,32 @@ impl Pusher {
             expires_at: record.expires_at,
             revision: record.revision,
             revoked_at: record.revoked_at,
+            signature_algorithm: None,
             signature: None,
         }
     }
 
-    fn signature_for(&self, record: &CredentialRecord) -> Result<Option<String>, PushError> {
-        match &self.signing {
-            Some(signing) => signing
-                .sign(&Self::entry_of(record))
-                .map(Some)
-                .map_err(|error| PushError::Internal {
-                    action: "sign",
-                    detail: format!("{error:#}"),
-                }),
-            None => Ok(None),
-        }
+    fn signature_for(
+        &self,
+        record: &CredentialRecord,
+    ) -> Result<Option<(Option<String>, String)>, PushError> {
+        let guard = self.signing.read().unwrap_or_else(|err| err.into_inner());
+        let Some(signing) = guard.as_ref() else {
+            return Ok(None);
+        };
+        let alg = signing.alg();
+        let mut entry = Self::entry_of(record);
+        let alg_name = if alg == SignatureAlgorithm::Ed25519 {
+            None
+        } else {
+            entry.signature_algorithm = Some(alg.as_str().to_string());
+            Some(alg.as_str().to_string())
+        };
+        let signature = signing.sign(&entry).map_err(|error| PushError::Internal {
+            action: "sign",
+            detail: format!("{error:#}"),
+        })?;
+        Ok(Some((alg_name, signature)))
     }
 
     /// 登记一条凭据。失败意味着"对方没认"，调用方据此决定要不要交付明文。
@@ -288,7 +318,10 @@ impl Pusher {
             "revision": record.revision,
             "revoked_at": record.revoked_at,
         });
-        if let Some(signature) = self.signature_for(record)? {
+        if let Some((alg, signature)) = self.signature_for(record)? {
+            if let Some(alg) = alg {
+                body["signature_algorithm"] = json!(alg);
+            }
             body["signature"] = json!(signature);
         }
 
@@ -341,7 +374,10 @@ impl Pusher {
             "revoked_at": record.revoked_at,
         });
         // 签名覆盖“已撤销的那条记录”：验证方会用它替换旧签名。
-        if let Some(signature) = self.signature_for(record)? {
+        if let Some((alg, signature)) = self.signature_for(record)? {
+            if let Some(alg) = alg {
+                body["signature_algorithm"] = json!(alg);
+            }
             body["signature"] = json!(signature);
         }
         let response = self
@@ -369,11 +405,59 @@ impl Pusher {
         Err(rejected("revoke", peer, url, status, &text))
     }
 
+    /// 推送当前签好名的 trust bundle（PUT）。返回对端的 JSON 响应（`revision/accepted/applied`）。
+    pub async fn push_trust_bundle(
+        &self,
+        peer: &str,
+        url: &str,
+        bundle: &wist_auth::trust_bundle::TrustBundle,
+    ) -> Result<Value, PushError> {
+        self.put_json("trust-bundle", peer, url, bundle).await
+    }
+
+    /// 推送 issuer keyset（PUT）。返回对端的 JSON 响应（`generation/accepted/applied`）。
+    pub async fn push_issuer_keys(
+        &self,
+        peer: &str,
+        url: &str,
+        keyset: &wist_auth::trust_bundle::IssuerKeySet,
+    ) -> Result<Value, PushError> {
+        self.put_json("issuer-keys", peer, url, keyset).await
+    }
+
+    async fn put_json<T: serde::Serialize>(
+        &self,
+        action: &'static str,
+        peer: &str,
+        url: &str,
+        payload: &T,
+    ) -> Result<Value, PushError> {
+        let response = self
+            .client
+            .put(url)
+            .json(payload)
+            .send()
+            .await
+            .map_err(|error| unreachable(action, peer, url, &error))?;
+        let status = response.status();
+        if !status.is_success() {
+            let text = response.text().await.unwrap_or_default();
+            return Err(rejected(action, peer, url, status, &text));
+        }
+        let text = response.text().await.unwrap_or_default();
+        Ok(serde_json::from_str::<Value>(&text).unwrap_or(Value::Null))
+    }
+
     /// 心跳：探一次可达性，返回耗时（毫秒）。2xx 才算在线。
     ///
     /// 探测本身走同一套 mTLS —— 「能握手」比「能 ping 通」有意义得多：
     /// 证书过期、链不对、时间偏了，都会在这里暴露，而不是等到推送失败。
     pub async fn probe(&self, url: &str) -> Result<u64, PushError> {
+        self.probe_health(url).await.map(|(latency, _)| latency)
+    }
+
+    /// 同 [`probe`]，并返回 `/healthz` 的 JSON（用于采集 `supported_sig_algs` 等能力）。
+    pub async fn probe_health(&self, url: &str) -> Result<(u64, Option<Value>), PushError> {
         let started = Instant::now();
         let response = self
             .client
@@ -398,7 +482,9 @@ impl Pusher {
                 message: String::new(),
             });
         }
-        Ok(started.elapsed().as_millis() as u64)
+        let latency = started.elapsed().as_millis() as u64;
+        let health = response.json::<Value>().await.ok();
+        Ok((latency, health))
     }
 }
 
@@ -565,6 +651,54 @@ mod tests {
             .error_category(),
             ErrorCategory::Sys
         );
+    }
+
+    #[test]
+    fn p384_signer_emits_algorithm_and_verifies() {
+        let (pkcs8, public) =
+            wist_auth::signing::generate_signing_key(SignatureAlgorithm::EcdsaP384Sha384)
+                .expect("p384 key");
+        let key = SigningKey::from_pkcs8_with_alg(
+            pkcs8,
+            SignatureAlgorithm::EcdsaP384Sha384,
+            "cred-p384-1",
+        )
+        .expect("signing key");
+        let slot = Arc::new(RwLock::new(Some(Arc::new(key))));
+        let pusher = Pusher {
+            client: Client::new(),
+            timeout: Duration::from_secs(1),
+            signing: slot,
+        };
+        let record = CredentialRecord {
+            credential_id: "cred_1".to_string(),
+            digest: "ab".repeat(32),
+            subject: "ci".to_string(),
+            owner: "admin:test".to_string(),
+            purpose: "test".to_string(),
+            roles: vec!["read".to_string()],
+            resources: Default::default(),
+            audience: "wist-center".to_string(),
+            break_glass: false,
+            issued_at: 1,
+            expires_at: 2,
+            revision: 1,
+            revoked_at: None,
+            last_used_at: None,
+        };
+        let (alg, signature) = pusher
+            .signature_for(&record)
+            .expect("sign")
+            .expect("signed");
+        assert_eq!(alg.as_deref(), Some("ecdsa-p384-sha384"));
+        let mut entry = Pusher::entry_of(&record);
+        entry.signature_algorithm = Some("ecdsa-p384-sha384".to_string());
+        let verifier = wist_auth::signing::VerifierKey::ecdsa_p384(public).expect("verifier");
+        assert!(wist_auth::signing::verify_entry(
+            &entry,
+            &signature,
+            &[verifier]
+        ));
     }
 
     #[test]
