@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use serde::{Deserialize, Serialize};
@@ -83,6 +84,8 @@ pub struct IssuerKeyService {
     pending_new_kid: Mutex<Option<String>>,
     last_rotated_at: Mutex<Option<i64>>,
     root_rotation_error: Mutex<Option<String>>,
+    /// 是否有一次手动/定时轮换（或加 root）正在跑（异步任务的可观察状态）。
+    rotation_running: AtomicBool,
     rotation_lock: Mutex<()>,
     pub(crate) rotation_gate: tokio::sync::Mutex<()>,
     rotate_days: u64,
@@ -97,6 +100,19 @@ pub struct IssuerKeyService {
 struct RootKey {
     signing: SigningKey,
     path: PathBuf,
+}
+
+/// 「轮换进行中」标记的 RAII 释放器：后台任务结束（含 panic）后自动清掉标记。
+pub struct RotationRunningGuard {
+    service: Arc<IssuerKeyService>,
+}
+
+impl Drop for RotationRunningGuard {
+    fn drop(&mut self) {
+        self.service
+            .rotation_running
+            .store(false, Ordering::Release);
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -452,6 +468,7 @@ impl IssuerKeyService {
             pending_new_kid: Mutex::new(pending_new_kid),
             last_rotated_at: Mutex::new(last_rotated_at),
             root_rotation_error: Mutex::new(None),
+            rotation_running: AtomicBool::new(false),
             rotation_lock: Mutex::new(()),
             rotation_gate: tokio::sync::Mutex::new(()),
             rotate_days: issue.issuer_root_rotate_days,
@@ -510,6 +527,10 @@ impl IssuerKeyService {
                 "root_rotation_last_error".to_string(),
                 json!(self.root_rotation_last_error()),
             );
+            object.insert(
+                "root_rotation_running".to_string(),
+                json!(self.rotation_running()),
+            );
             object.insert("root_kids".to_string(), json!(self.root_kids()));
             object.insert(
                 "root_rotations".to_string(),
@@ -517,6 +538,20 @@ impl IssuerKeyService {
             );
         }
         value
+    }
+
+    pub fn rotation_running(&self) -> bool {
+        self.rotation_running.load(Ordering::Acquire)
+    }
+
+    /// 占用「轮换进行中」标记；已有轮换在跑时返回 None。
+    pub fn try_start_rotation(self: &Arc<Self>) -> Option<RotationRunningGuard> {
+        self.rotation_running
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()?;
+        Some(RotationRunningGuard {
+            service: Arc::clone(self),
+        })
     }
 
     pub fn root_kids(&self) -> Vec<String> {

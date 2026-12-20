@@ -1375,23 +1375,12 @@ struct RotateIssuerRootRequest {
     timeout_seconds: Option<u64>,
 }
 
-fn root_rotation_timeout(phase: &str, kid: &str, generation: u64, pending: &[String]) -> Response {
-    ApiError::new(
-        StatusCode::CONFLICT,
-        "root_rotation_timeout",
-        format!(
-            "issuer root rotation {kid:?} timed out in phase {phase}: peers have not acknowledged keyset generation {generation}: {}",
-            pending.join(", ")
-        ),
-    )
-    .with_field("phase", phase)
-    .with_field("kid", kid)
-    .with_field("generation", generation.to_string())
-    .with_field("peers", pending.join(","))
-    .into_response()
-}
-
-/// 手动触发 issuer root 轮换（应急/测试入口）；正常由内置定时任务驱动。
+/// 手动触发 issuer root 轮换（异步任务）。
+///
+/// 立即返回 202（`started=true`），后台任务继续：先把新 root 加上（双签 keyset），
+/// 再等依赖 keyset 的认证系统确认，然后收缩旧 root。进度/结果从
+/// `GET /api/v1/issuer-keys` 读（`root_rotation_running` / `root_rotation_phase` /
+/// `root_rotation_pending` / `root_rotation_last_error` / `root_rotations`）。
 async fn rotate_issuer_root(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -1402,57 +1391,69 @@ async fn rotate_issuer_root(
         Ok(operator) => operator,
         Err(denied) => return denied.into_response(),
     };
+    let Some(service) = state.issuer_keys.as_ref() else {
+        return issuer_keys_unavailable();
+    };
     let timeout = Duration::from_secs(body.timeout_seconds.unwrap_or(180).clamp(1, 900));
-    match rotate_root(
-        &state,
-        body.kid.as_deref(),
-        timeout,
-        "manual",
-        Some(&operator),
-    )
-    .await
-    {
-        Ok(done) => {
-            log::info!(
-                "event=IssuerRootRotated kid={} generation={} removed={:?} operator={operator}",
+    let Some(guard) = service.try_start_rotation() else {
+        return ApiError::new(
+            StatusCode::CONFLICT,
+            "root_rotation_in_progress",
+            "an issuer root rotation is already running; wait for it to finish and retry",
+        )
+        .with_field("phase", service.root_rotation_phase())
+        .with_field(
+            "pending",
+            service.pending_root_rotation().unwrap_or_default(),
+        )
+        .into_response();
+    };
+    let kid = body.kid;
+    let state_bg = state.clone();
+    let operator_bg = operator.clone();
+    let kid_bg = kid.clone();
+    let timeout_secs = timeout.as_secs();
+    tokio::spawn(async move {
+        let _running = guard;
+        match rotate_root(
+            &state_bg,
+            kid_bg.as_deref(),
+            timeout,
+            "manual",
+            Some(&operator_bg),
+        )
+        .await
+        {
+            Ok(done) => log::info!(
+                "event=IssuerRootRotated kid={} generation={} removed={:?} operator={operator_bg}",
                 done.kid,
                 done.generation,
                 done.removed_roots
-            );
-            Json(json!({
-                "rotated": true,
-                "kid": done.kid,
-                "generation": done.generation,
-                "roots": done.roots,
-                "removed_roots": done.removed_roots,
-            }))
-            .into_response()
-        }
-        Err(RootRotationError::Unavailable) => issuer_keys_unavailable(),
-        Err(RootRotationError::UnsupportedPeers {
-            peers,
-            kid,
-            generation,
-        }) => ApiError::new(
-            StatusCode::CONFLICT,
-            "root_rotation_unsupported_by_peer",
-            format!(
-                "issuer root {kid:?} was added (generation {generation}, dual-signed); cannot shrink old roots: peers are unreachable or have not reported root_rotation support: {}",
-                peers.join(", ")
             ),
-        )
-        .with_field("peers", peers.join(","))
-        .with_field("kid", kid)
-        .with_field("generation", generation.to_string())
-        .into_response(),
-        Err(RootRotationError::Key(error)) => issuer_key_error(error),
-        Err(RootRotationError::Timeout {
-            phase,
-            kid,
-            generation,
-            pending,
-        }) => root_rotation_timeout(phase, &kid, generation, &pending),
-    }
+            Err(RootRotationError::Unavailable) => {
+                log::warn!("event=IssuerRootRotationSkipped reason=issuer_keys_unavailable");
+            }
+            Err(error) => {
+                log::warn!(
+                    "event=IssuerRootRotationFailed error={} operator={operator_bg}",
+                    error.summary()
+                );
+            }
+        }
+    });
+    (
+        StatusCode::ACCEPTED,
+        Json(json!({
+            "started": true,
+            "status": "running",
+            "kid": kid,
+            "timeout_seconds": timeout_secs,
+            "root_rotation_running": true,
+            "root_rotation_pending": service.pending_root_rotation(),
+            "root_rotation_phase": service.root_rotation_phase(),
+        })),
+    )
+        .into_response()
 }
 
 async fn retire_issuer_key(
@@ -3562,6 +3563,26 @@ mod tests {
                 .call_with_headers(method, uri, credential, peer, body)
                 .await;
             (status, value)
+        }
+
+        /// 轮换现在是异步任务：等后台 `root_rotation_running` 归零，返回最终的 issuer-keys 视图。
+        async fn wait_rotation_idle(&self) -> Value {
+            for _ in 0..400 {
+                let (_, keys) = self
+                    .call(
+                        "GET",
+                        "/api/v1/issuer-keys",
+                        Some(PAGE_PASSWORD),
+                        "127.0.0.1",
+                        None,
+                    )
+                    .await;
+                if keys["root_rotation_running"] != true {
+                    return keys;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            panic!("root rotation did not finish in time");
         }
 
         async fn call_with_headers(
@@ -6871,22 +6892,11 @@ mod tests {
                 Some(json!({"kid": "root-2", "timeout_seconds": 5})),
             )
             .await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body["rotated"], true);
-        assert_eq!(body["kid"], "root-2");
-        assert_eq!(body["generation"], 3);
-        assert_eq!(body["roots"].as_array().expect("roots").len(), 1);
-        assert_eq!(body["removed_roots"], json!(["root-1"]));
-
-        let (_, keys) = harness
-            .call(
-                "GET",
-                "/api/v1/issuer-keys",
-                Some(PAGE_PASSWORD),
-                "127.0.0.1",
-                None,
-            )
-            .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        assert_eq!(body["started"], true);
+        let keys = harness.wait_rotation_idle().await;
+        assert_eq!(keys["generation"], 3);
+        assert_eq!(keys["root_kids"], json!(["root-2"]));
         assert_eq!(
             keys["root_public_keys"]
                 .as_array()
@@ -6984,29 +6994,22 @@ mod tests {
                 Some(json!({"kid": "root-2", "timeout_seconds": 1})),
             )
             .await;
-        assert_eq!(status, StatusCode::CONFLICT, "{body}");
-        assert_eq!(body["error"]["code"], "root_rotation_unsupported_by_peer");
-        assert_eq!(body["error"]["fields"]["peers"], "wist-center");
-        assert_eq!(body["error"]["fields"]["kid"], "root-2");
-        assert_eq!(body["error"]["fields"]["generation"], "2");
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        assert_eq!(body["started"], true);
 
-        // 即便 peer 不支持，新 root 也已经加上（双 root 双签状态，安全）：
-        // 「加 root」不该被 peer 能力阻塞。
-        let (_, keys) = harness
-            .call(
-                "GET",
-                "/api/v1/issuer-keys",
-                Some(PAGE_PASSWORD),
-                "127.0.0.1",
-                None,
-            )
-            .await;
+        // 即便 peer 不支持/不可达，新 root 也已经加上（双 root 双签状态，安全）；
+        // 后台任务只拦在「收缩」一步，并把原因写进 root_rotation_last_error。
+        let keys = harness.wait_rotation_idle().await;
         assert_eq!(keys["generation"], 2);
         assert_eq!(keys["root_rotation_pending"], "root-2");
         assert_eq!(keys["root_rotation_phase"], "preparing");
         assert_eq!(keys["root_public_keys"].as_array().expect("roots").len(), 2);
         assert_eq!(keys["roots"].as_array().expect("keyset roots").len(), 2);
         assert_eq!(keys["signatures"].as_array().expect("signatures").len(), 2);
+        let last_error = keys["root_rotation_last_error"].as_str().expect("error");
+        assert!(last_error.contains("root-2"), "{last_error}");
+        assert!(last_error.contains("wist-center"), "{last_error}");
+        assert!(last_error.contains("cannot shrink"), "{last_error}");
 
         harness
             .state
@@ -7023,12 +7026,13 @@ mod tests {
                 Some(json!({"kid": "root-2", "timeout_seconds": 1})),
             )
             .await;
-        assert_eq!(status, StatusCode::CONFLICT, "{body}");
-        assert_eq!(body["error"]["code"], "root_rotation_timeout");
-        assert_eq!(body["error"]["fields"]["phase"], "prepare");
-        assert_eq!(body["error"]["fields"]["generation"], "2");
-        assert_eq!(body["error"]["fields"]["kid"], "root-2");
-        assert_eq!(body["error"]["fields"]["peers"], "wist-center");
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let keys = harness.wait_rotation_idle().await;
+        assert_eq!(keys["generation"], 2);
+        assert_eq!(keys["root_rotation_pending"], "root-2");
+        let last_error = keys["root_rotation_last_error"].as_str().expect("error");
+        assert!(last_error.contains("phase prepare"), "{last_error}");
+        assert!(last_error.contains("generation 2"), "{last_error}");
 
         // peer 确认双签 keyset（gen2）后重试：进入 finalize 阶段并等待 gen3。
         harness
@@ -7046,11 +7050,13 @@ mod tests {
                 Some(json!({"timeout_seconds": 1})),
             )
             .await;
-        assert_eq!(status, StatusCode::CONFLICT, "{body}");
-        assert_eq!(body["error"]["code"], "root_rotation_timeout");
-        assert_eq!(body["error"]["fields"]["phase"], "finalize");
-        assert_eq!(body["error"]["fields"]["generation"], "3");
-        assert_eq!(body["error"]["fields"]["kid"], "root-2");
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let keys = harness.wait_rotation_idle().await;
+        assert_eq!(keys["generation"], 3);
+        assert_eq!(keys["root_rotation_phase"], "finalizing");
+        assert_eq!(keys["root_public_keys"].as_array().expect("roots").len(), 1);
+        let last_error = keys["root_rotation_last_error"].as_str().expect("error");
+        assert!(last_error.contains("phase finalize"), "{last_error}");
 
         // peer 未确认 gen3 时重试：已是 finalizing，错误阶段必须报 finalize 而不是 prepare。
         let (status, body) = harness
@@ -7062,10 +7068,11 @@ mod tests {
                 Some(json!({"timeout_seconds": 1})),
             )
             .await;
-        assert_eq!(status, StatusCode::CONFLICT, "{body}");
-        assert_eq!(body["error"]["code"], "root_rotation_timeout");
-        assert_eq!(body["error"]["fields"]["phase"], "finalize");
-        assert_eq!(body["error"]["fields"]["generation"], "3");
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let keys = harness.wait_rotation_idle().await;
+        let last_error = keys["root_rotation_last_error"].as_str().expect("error");
+        assert!(last_error.contains("phase finalize"), "{last_error}");
+        assert!(last_error.contains("generation 3"), "{last_error}");
 
         harness
             .state
@@ -7082,27 +7089,12 @@ mod tests {
                 Some(json!({"timeout_seconds": 5})),
             )
             .await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body["rotated"], true);
-        assert_eq!(body["kid"], "root-2");
-        assert_eq!(body["generation"], 3);
-        let (_, keys) = harness
-            .call(
-                "GET",
-                "/api/v1/issuer-keys",
-                Some(PAGE_PASSWORD),
-                "127.0.0.1",
-                None,
-            )
-            .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let keys = harness.wait_rotation_idle().await;
+        assert_eq!(keys["generation"], 3);
         assert!(keys["root_rotation_pending"].is_null());
-        assert_eq!(
-            keys["root_public_keys"]
-                .as_array()
-                .expect("root public keys")
-                .len(),
-            1
-        );
+        assert_eq!(keys["root_public_keys"].as_array().expect("roots").len(), 1);
+        assert!(keys["root_rotation_last_error"].is_null());
     }
 
     #[tokio::test]

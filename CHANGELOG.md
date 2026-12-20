@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.10.4-alpha] - 2026-12-21
+
+### 变更
+
+- 手动轮换改为**异步任务**：`POST /api/v1/issuer-keys/rotate-root` 立即返回 202
+  （`started=true`），后台继续执行「加新 root → 等依赖 keyset 的认证系统确认 → 收缩旧 root」；
+  已有轮换在跑时返回 409 `root_rotation_in_progress`。进度/结果从 `GET /api/v1/issuer-keys` 读。
+- `GET /api/v1/issuer-keys` 新增 `root_rotation_running`（后台轮换是否在跑）。
+- 定时轮换与手动轮换互斥：已有任务在跑时定时 tick 直接跳过（`InProgress`），不再在锁上排队后
+  重复触发新轮换。
+
 ## [0.10.3-alpha] - 2026-12-21
 
 ### 修复

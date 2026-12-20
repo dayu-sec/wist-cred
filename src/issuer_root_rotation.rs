@@ -45,7 +45,7 @@ pub enum RootRotationError {
 }
 
 impl RootRotationError {
-    fn summary(&self) -> String {
+    pub(crate) fn summary(&self) -> String {
         match self {
             Self::Unavailable => "issuer keyset is not configured".to_string(),
             Self::UnsupportedPeers {
@@ -265,8 +265,13 @@ pub enum SchedulerStep {
     Disabled,
     Baseline(i64),
     NotDue,
+    /// 已有一轮轮换在跑（手动或上一轮定时任务），本轮跳过。
+    InProgress,
     Unsupported(Vec<String>),
-    Rotated { kid: String, generation: u64 },
+    Rotated {
+        kid: String,
+        generation: u64,
+    },
     Failed(String),
 }
 
@@ -303,6 +308,9 @@ pub async fn scheduler_tick(state: &AppState, timeout: Duration, now: i64) -> Sc
     if !service.root_rotation_due(now) {
         return SchedulerStep::NotDue;
     }
+    let Some(_running) = service.try_start_rotation() else {
+        return SchedulerStep::InProgress;
+    };
     let previous_error = service.root_rotation_last_error();
     match rotate_root(state, None, timeout, "scheduled", None).await {
         Ok(done) => {
