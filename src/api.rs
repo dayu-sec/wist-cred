@@ -7095,6 +7095,123 @@ mod tests {
         assert!(keys["root_rotation_pending"].is_null());
         assert_eq!(keys["root_public_keys"].as_array().expect("roots").len(), 1);
         assert!(keys["root_rotation_last_error"].is_null());
+        // 即使经过 finalize 超时后的续跑，完成记录里也要保留实际移除的旧 root。
+        let records = keys["root_rotations"].as_array().expect("records");
+        assert_eq!(records[0]["status"], "completed");
+        assert_eq!(records[0]["removed_roots"], json!(["root-1"]));
+    }
+
+    #[tokio::test]
+    async fn rotate_issuer_root_is_async_and_rejects_concurrent_requests() {
+        let harness = Harness::new()
+            .with_peer("wist-center", "center.internal")
+            .with_trust_signing()
+            .with_issuer_keys();
+        harness
+            .state
+            .peers
+            .update_trust_push("wist-center", |item| {
+                item.root_rotation = Some(true);
+            });
+
+        let before = harness
+            .call(
+                "GET",
+                "/api/v1/issuer-keys",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                None,
+            )
+            .await
+            .1;
+        assert_eq!(before["root_rotation_running"], false);
+
+        let (status, body) = harness
+            .call(
+                "POST",
+                "/api/v1/issuer-keys/rotate-root",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                Some(json!({"timeout_seconds": 1})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        assert_eq!(body["started"], true);
+        assert_eq!(body["root_rotation_running"], true);
+
+        // 后台任务在等 peer 确认（1s）：此时应能观测到 running，并发再点返回 409。
+        let (_, running) = harness
+            .call(
+                "GET",
+                "/api/v1/issuer-keys",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                None,
+            )
+            .await;
+        assert_eq!(running["root_rotation_running"], true);
+
+        let (status, body) = harness
+            .call(
+                "POST",
+                "/api/v1/issuer-keys/rotate-root",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                Some(json!({"timeout_seconds": 1})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"]["code"], "root_rotation_in_progress");
+
+        let keys = harness.wait_rotation_idle().await;
+        assert_eq!(keys["root_rotation_running"], false);
+        assert_eq!(keys["generation"], 2);
+        let pending = keys["root_rotation_pending"].as_str().expect("pending");
+        assert!(pending.starts_with("root-"));
+        assert_ne!(pending, "root-1");
+        let last_error = keys["root_rotation_last_error"].as_str().expect("error");
+        assert!(last_error.contains("phase prepare"), "{last_error}");
+    }
+
+    #[tokio::test]
+    async fn scheduler_skips_while_a_rotation_is_running() {
+        use crate::issuer_root_rotation::{SchedulerStep, scheduler_tick};
+
+        let harness = Harness::new()
+            .with_trust_signing()
+            .with_issuer_keys_rotate_days(7);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_secs() as i64;
+        let day = 86_400i64;
+        let step = scheduler_tick(&harness.state, Duration::from_secs(1), now).await;
+        assert_eq!(step, SchedulerStep::Baseline(now));
+
+        let service = harness.state.issuer_keys.as_ref().expect("issuer keys");
+        let guard = service.try_start_rotation().expect("acquire running guard");
+        let step = scheduler_tick(&harness.state, Duration::from_secs(1), now + 7 * day).await;
+        assert_eq!(step, SchedulerStep::InProgress);
+        let keys = harness
+            .call(
+                "GET",
+                "/api/v1/issuer-keys",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                None,
+            )
+            .await
+            .1;
+        assert_eq!(keys["generation"], 1);
+        assert!(keys["root_rotation_pending"].is_null());
+        drop(guard);
+
+        let step = scheduler_tick(&harness.state, Duration::from_secs(1), now + 7 * day).await;
+        let SchedulerStep::Rotated { kid, generation } = step else {
+            panic!("expected rotation after guard release, got {step:?}");
+        };
+        assert!(kid.starts_with("root-"));
+        assert_eq!(generation, 3);
     }
 
     #[tokio::test]

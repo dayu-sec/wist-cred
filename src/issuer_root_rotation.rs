@@ -145,6 +145,9 @@ pub async fn rotate_root(
         return Err(RootRotationError::Unavailable);
     };
     let _gate = service.rotation_gate.lock().await;
+    // 新一轮尝试开始：先清掉上一次失败留下的错误，避免页面把旧错误当成这次的结果。
+    // （如果这次又失败，对应分支会重新写入新错误。）
+    service.set_root_rotation_error(None);
 
     // 1. 先加新 root（旧+新双签 keyset）：这一步是安全的、不依赖任何 peer，
     //    旧 root 仍在 active 集合里，现有验证方不会被破坏。

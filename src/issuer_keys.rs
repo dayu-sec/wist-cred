@@ -82,6 +82,9 @@ pub struct IssuerKeyService {
     root_rotations: Mutex<Vec<RootRotationRecord>>,
     roots: RwLock<Vec<RootKey>>,
     pending_new_kid: Mutex<Option<String>>,
+    /// 「收缩到新 root」时实际移除的旧 root kid（final 阶段完成但 peer 尚未确认时保留，
+    /// 供续跑完成时写进轮转记录）。
+    pending_removed_roots: Mutex<Vec<String>>,
     last_rotated_at: Mutex<Option<i64>>,
     root_rotation_error: Mutex<Option<String>>,
     /// 是否有一次手动/定时轮换（或加 root）正在跑（异步任务的可观察状态）。
@@ -121,6 +124,8 @@ struct RootStateFile {
     roots: Vec<RootStateEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pending_new_kid: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pending_removed_roots: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_rotated_at: Option<i64>,
 }
@@ -195,50 +200,56 @@ impl IssuerKeyService {
 
         // root 集合以 cred 管理的 `issuer-roots.json` 为准（自动轮换后退旧 root）；
         // 无状态文件时用配置里的 root 初始化。
-        let (roots, pending_new_kid, last_rotated_at) = if root_state_path.exists() {
-            let text = fs::read_to_string(&root_state_path)
-                .map_err(|err| anyhow::anyhow!("read {}: {err}", root_state_path.display()))?;
-            let state: RootStateFile = serde_json::from_str(&text)
-                .map_err(|err| anyhow::anyhow!("parse {}: {err}", root_state_path.display()))?;
-            if state.roots.is_empty() {
-                anyhow::bail!("{} has no roots", root_state_path.display());
-            }
-            let mut roots = Vec::with_capacity(state.roots.len());
-            for entry in &state.roots {
-                let alg = SignatureAlgorithm::parse(&entry.alg)
-                    .map_err(|err| anyhow::anyhow!("root {:?} alg: {err}", entry.kid))?;
-                let signing = SigningKey::load_with_alg(&entry.path, alg, &entry.kid)?;
-                roots.push(RootKey {
-                    signing,
-                    path: entry.path.clone(),
-                });
-            }
-            if let Some(pending) = &state.pending_new_kid
-                && !roots.iter().any(|root| root.signing.kid() == pending)
-            {
-                anyhow::bail!(
-                    "{} pending root {:?} is not in the active root list",
-                    root_state_path.display(),
-                    pending
-                );
-            }
-            (roots, state.pending_new_kid, state.last_rotated_at)
-        } else {
-            if issue.issuer_roots.is_empty() {
-                return Ok(None);
-            }
-            let roots = issue
-                .issuer_roots
-                .iter()
-                .map(|root| {
-                    Ok(RootKey {
-                        signing: SigningKey::load_with_alg(&root.path, root.alg, &root.kid)?,
-                        path: root.path.clone(),
+        let (roots, pending_new_kid, last_rotated_at, pending_removed_roots) =
+            if root_state_path.exists() {
+                let text = fs::read_to_string(&root_state_path)
+                    .map_err(|err| anyhow::anyhow!("read {}: {err}", root_state_path.display()))?;
+                let state: RootStateFile = serde_json::from_str(&text)
+                    .map_err(|err| anyhow::anyhow!("parse {}: {err}", root_state_path.display()))?;
+                if state.roots.is_empty() {
+                    anyhow::bail!("{} has no roots", root_state_path.display());
+                }
+                let mut roots = Vec::with_capacity(state.roots.len());
+                for entry in &state.roots {
+                    let alg = SignatureAlgorithm::parse(&entry.alg)
+                        .map_err(|err| anyhow::anyhow!("root {:?} alg: {err}", entry.kid))?;
+                    let signing = SigningKey::load_with_alg(&entry.path, alg, &entry.kid)?;
+                    roots.push(RootKey {
+                        signing,
+                        path: entry.path.clone(),
+                    });
+                }
+                if let Some(pending) = &state.pending_new_kid
+                    && !roots.iter().any(|root| root.signing.kid() == pending)
+                {
+                    anyhow::bail!(
+                        "{} pending root {:?} is not in the active root list",
+                        root_state_path.display(),
+                        pending
+                    );
+                }
+                (
+                    roots,
+                    state.pending_new_kid,
+                    state.last_rotated_at,
+                    state.pending_removed_roots,
+                )
+            } else {
+                if issue.issuer_roots.is_empty() {
+                    return Ok(None);
+                }
+                let roots = issue
+                    .issuer_roots
+                    .iter()
+                    .map(|root| {
+                        Ok(RootKey {
+                            signing: SigningKey::load_with_alg(&root.path, root.alg, &root.kid)?,
+                            path: root.path.clone(),
+                        })
                     })
-                })
-                .collect::<anyhow::Result<Vec<_>>>()?;
-            (roots, None, None)
-        };
+                    .collect::<anyhow::Result<Vec<_>>>()?;
+                (roots, None, None, Vec::new())
+            };
         let root_signers: Vec<SigningKey> = roots.iter().map(|root| root.signing.clone()).collect();
         let root_verifiers: Vec<VerifierKey> = roots
             .iter()
@@ -466,6 +477,7 @@ impl IssuerKeyService {
             root_rotations: Mutex::new(root_rotations),
             roots: RwLock::new(roots),
             pending_new_kid: Mutex::new(pending_new_kid),
+            pending_removed_roots: Mutex::new(pending_removed_roots),
             last_rotated_at: Mutex::new(last_rotated_at),
             root_rotation_error: Mutex::new(None),
             rotation_running: AtomicBool::new(false),
@@ -690,6 +702,11 @@ impl IssuerKeyService {
                 })
                 .collect(),
             pending_new_kid: pending_new_kid.map(str::to_string),
+            pending_removed_roots: self
+                .pending_removed_roots
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .clone(),
             last_rotated_at,
         };
         let text = serde_json::to_string_pretty(&state)
@@ -702,6 +719,20 @@ impl IssuerKeyService {
             .lock()
             .unwrap_or_else(|err| err.into_inner())
             .clone()
+    }
+
+    fn pending_removed_roots(&self) -> Vec<String> {
+        self.pending_removed_roots
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone()
+    }
+
+    fn set_pending_removed_roots(&self, roots: Vec<String>) {
+        *self
+            .pending_removed_roots
+            .lock()
+            .unwrap_or_else(|err| err.into_inner()) = roots;
     }
 
     pub fn root_rotation_phase(&self) -> &'static str {
@@ -874,8 +905,11 @@ impl IssuerKeyService {
             path: key_path.clone(),
         });
         let old_pending = self.pending_root_rotation();
+        let old_removed = self.pending_removed_roots();
         let last_rotated = self.last_root_rotated_at();
+        self.set_pending_removed_roots(Vec::new());
         if let Err(err) = self.persist_root_state(&updated_roots, Some(&kid), last_rotated) {
+            self.set_pending_removed_roots(old_removed);
             let _ = fs::remove_file(&key_path);
             return Err(err);
         }
@@ -886,11 +920,13 @@ impl IssuerKeyService {
         let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
         let mut next = state.clone();
         if let Err(err) = bump_and_sign(&new_signers, &mut next) {
+            self.set_pending_removed_roots(old_removed);
             let _ = self.persist_root_state(&current_roots, old_pending.as_deref(), last_rotated);
             let _ = fs::remove_file(&key_path);
             return Err(err);
         }
         if let Err(err) = persist_keyset(&self.keyset_path, &next) {
+            self.set_pending_removed_roots(old_removed);
             let _ = self.persist_root_state(&current_roots, old_pending.as_deref(), last_rotated);
             let _ = fs::remove_file(&key_path);
             return Err(err);
@@ -949,27 +985,12 @@ impl IssuerKeyService {
                 kid: pending,
                 generation: self.generation(),
                 roots: self.root_public_lines(),
-                removed_roots: Vec::new(),
+                removed_roots: self.pending_removed_roots(),
             });
         }
         let kept = vec![new_root];
         let kept_signers = vec![kept[0].signing.clone()];
         let last_rotated = self.last_root_rotated_at();
-        self.persist_root_state(&kept, Some(&pending), last_rotated)?;
-        let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
-        let mut next = state.clone();
-        if let Err(err) = bump_and_sign(&kept_signers, &mut next) {
-            let _ = self.persist_root_state(&current_roots, Some(&pending), last_rotated);
-            return Err(err);
-        }
-        if let Err(err) = persist_keyset(&self.keyset_path, &next) {
-            let _ = self.persist_root_state(&current_roots, Some(&pending), last_rotated);
-            return Err(err);
-        }
-        let generation = next.generation;
-        *state = next;
-        *self.roots.write().unwrap_or_else(|err| err.into_inner()) = kept.clone();
-        drop(state);
         let mut removed_roots = Vec::new();
         for root in &current_roots {
             let kid = root.signing.kid().to_string();
@@ -977,6 +998,34 @@ impl IssuerKeyService {
                 continue;
             }
             removed_roots.push(kid);
+        }
+        let old_removed = self.pending_removed_roots();
+        self.set_pending_removed_roots(removed_roots.clone());
+        if let Err(err) = self.persist_root_state(&kept, Some(&pending), last_rotated) {
+            self.set_pending_removed_roots(old_removed);
+            return Err(err);
+        }
+        let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        let mut next = state.clone();
+        if let Err(err) = bump_and_sign(&kept_signers, &mut next) {
+            self.set_pending_removed_roots(old_removed);
+            let _ = self.persist_root_state(&current_roots, Some(&pending), last_rotated);
+            return Err(err);
+        }
+        if let Err(err) = persist_keyset(&self.keyset_path, &next) {
+            self.set_pending_removed_roots(old_removed);
+            let _ = self.persist_root_state(&current_roots, Some(&pending), last_rotated);
+            return Err(err);
+        }
+        let generation = next.generation;
+        *state = next;
+        *self.roots.write().unwrap_or_else(|err| err.into_inner()) = kept.clone();
+        drop(state);
+        for root in &current_roots {
+            let kid = root.signing.kid().to_string();
+            if kid == pending {
+                continue;
+            }
             if root.path.parent() == Some(self.root_keys_dir.as_path()) && root.path != kept[0].path
             {
                 let _ = fs::remove_file(&root.path);
@@ -1011,7 +1060,12 @@ impl IssuerKeyService {
             .unwrap_or_else(|err| err.into_inner())
             .clone();
         let now = now_secs();
-        self.persist_root_state(&roots, None, Some(now))?;
+        let old_removed = self.pending_removed_roots();
+        self.set_pending_removed_roots(Vec::new());
+        if let Err(err) = self.persist_root_state(&roots, None, Some(now)) {
+            self.set_pending_removed_roots(old_removed);
+            return Err(err);
+        }
         *self
             .pending_new_kid
             .lock()
@@ -1908,6 +1962,48 @@ mod tests {
     }
 
     #[test]
+    fn pending_removed_roots_survive_reopen_and_are_reported_on_resume() {
+        let dir = temp_dir("rotate-removed-reopen");
+        let issue = issue_config(&dir, None);
+        let service = IssuerKeyService::open(
+            &issue,
+            None,
+            Arc::new(RwLock::new(None)),
+            Arc::new(RwLock::new(None)),
+        )
+        .expect("open")
+        .expect("enabled");
+
+        service
+            .ensure_root_rotation(Some("root-2"))
+            .expect("prepare");
+        let first = service.finalize_root_rotation().expect("finalize");
+        assert_eq!(first.removed_roots, vec!["root-1"]);
+
+        // 模拟 final 阶段等待 peer 确认时进程重启：pending 与已移除的旧 root 都要保留。
+        drop(service);
+        let reopened = IssuerKeyService::open(
+            &issue,
+            None,
+            Arc::new(RwLock::new(None)),
+            Arc::new(RwLock::new(None)),
+        )
+        .expect("reopen")
+        .expect("enabled");
+        assert_eq!(reopened.pending_root_rotation().as_deref(), Some("root-2"));
+        let resumed = reopened.finalize_root_rotation().expect("finalize again");
+        assert_eq!(resumed.removed_roots, vec!["root-1"]);
+        assert_eq!(reopened.root_public_lines().len(), 1);
+
+        reopened.complete_root_rotation().expect("complete");
+        assert!(
+            reopened.finalize_root_rotation().is_err(),
+            "no pending after complete"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn open_recovers_when_crash_happened_after_shrinking_root_state() {
         let dir = temp_dir("rotate-crash-shrink");
         let issue = issue_config(&dir, None);
@@ -1996,6 +2092,7 @@ mod tests {
                 },
             ],
             pending_new_kid: Some("root-2".to_string()),
+            pending_removed_roots: Vec::new(),
             last_rotated_at: None,
         };
         fs::write(

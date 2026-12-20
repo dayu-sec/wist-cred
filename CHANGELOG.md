@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.10.5-alpha] - 2026-12-21
+
+### 修复
+
+- 轮换续跑记录保留 `removed_roots`：`issuer-roots.json` 记录 final 阶段实际移除的旧 root
+  （final 超时/重启后续跑完成时，completed 记录不再丢掉已移除的旧 root）。
+- 新一轮轮换开始时先清掉 `root_rotation_last_error`，避免把上次失败原因当成当前状态。
+
+### 测试
+
+- 新增：异步启动 + 并发返回 `409 root_rotation_in_progress`；轮换进行中定时 tick 跳过
+  （`SchedulerStep::InProgress`）；final 超时续跑后 completed 记录保留 `removed_roots`；
+  `pending_removed_roots` 跨重启持久化。
+
 ## [0.10.4-alpha] - 2026-12-21
 
 ### 变更
