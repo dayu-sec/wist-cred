@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.10.6-alpha] - 2026-12-21
+
+### 变更
+
+- 发布流水线不再构建/推送 `-example` 示例验证方镜像（`vX.Y.Z-example` / `latest-example`）；
+  `wist-cred-example` 二进制仍随 release tarball 发布，需要容器时用 `docker/Dockerfile.example` 自建。
+
 ## [0.10.5-alpha] - 2026-12-21
 
 ### 修复
