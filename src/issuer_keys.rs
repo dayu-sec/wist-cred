@@ -267,10 +267,7 @@ impl IssuerKeyService {
                 .keys
                 .iter()
                 .filter(|key| {
-                    key.purpose
-                        .iter()
-                        .any(|purpose| *purpose == KeyPurpose::Credential)
-                        && key.status == KeyStatus::Active
+                    key.purpose.contains(&KeyPurpose::Credential) && key.status == KeyStatus::Active
                 })
                 .count();
             if active_credentials > 1 {
@@ -283,9 +280,7 @@ impl IssuerKeyService {
                 .keys
                 .iter()
                 .filter(|key| {
-                    key.purpose
-                        .iter()
-                        .any(|purpose| *purpose == KeyPurpose::TrustBundle)
+                    key.purpose.contains(&KeyPurpose::TrustBundle)
                         && key.status == KeyStatus::Active
                 })
                 .count();
@@ -297,14 +292,8 @@ impl IssuerKeyService {
             }
             let mut active_trust_material: Option<Arc<SigningKey>> = None;
             for key in &keyset.keys {
-                let is_credential = key
-                    .purpose
-                    .iter()
-                    .any(|purpose| *purpose == KeyPurpose::Credential);
-                let is_trust_bundle = key
-                    .purpose
-                    .iter()
-                    .any(|purpose| *purpose == KeyPurpose::TrustBundle);
+                let is_credential = key.purpose.contains(&KeyPurpose::Credential);
+                let is_trust_bundle = key.purpose.contains(&KeyPurpose::TrustBundle);
                 if !is_credential && !is_trust_bundle {
                     continue;
                 }
@@ -444,10 +433,7 @@ impl IssuerKeyService {
 
         // 选择当前 active credential 私钥作为实际签名钥。
         if let Some(active) = keyset.keys.iter().find(|key| {
-            key.purpose
-                .iter()
-                .any(|purpose| *purpose == KeyPurpose::Credential)
-                && key.status == KeyStatus::Active
+            key.purpose.contains(&KeyPurpose::Credential) && key.status == KeyStatus::Active
         }) && let Some(signing) = private_keys.get(&active.kid)
         {
             *signer_slot.write().unwrap_or_else(|err| err.into_inner()) =
@@ -1010,10 +996,7 @@ impl IssuerKeyService {
             .keys
             .iter()
             .find(|key| {
-                key.purpose
-                    .iter()
-                    .any(|purpose| *purpose == KeyPurpose::Credential)
-                    && key.status == KeyStatus::Active
+                key.purpose.contains(&KeyPurpose::Credential) && key.status == KeyStatus::Active
             })
             .map(|key| line_for(key.alg, &key.public_key))
     }
@@ -1065,7 +1048,7 @@ impl IssuerKeyService {
             )));
         }
         let (pkcs8, public) =
-            generate_signing_key(alg).map_err(|err| KeyError::Invalid(format!("{err}")))?;
+            generate_signing_key(alg).map_err(|err| KeyError::Invalid(err.to_string()))?;
         let signing = SigningKey::from_pkcs8_with_alg(pkcs8.clone(), alg, &kid)
             .map_err(|err| KeyError::Invalid(format!("{err:#}")))?;
         let path = self.keys_dir.join(format!("{kid}.key"));
@@ -1609,10 +1592,7 @@ mod tests {
                 .keyset()
                 .keys
                 .iter()
-                .filter(|key| key
-                    .purpose
-                    .iter()
-                    .any(|purpose| *purpose == KeyPurpose::Credential)
+                .filter(|key| key.purpose.contains(&KeyPurpose::Credential)
                     && key.status == KeyStatus::Active)
                 .count(),
             1
@@ -1654,7 +1634,7 @@ mod tests {
 
         // 单 root 初始化。
         let service = IssuerKeyService::open(
-            &make_issue(&[path1.clone()]),
+            &make_issue(std::slice::from_ref(&path1)),
             None,
             Arc::new(RwLock::new(None)),
             Arc::new(RwLock::new(None)),
@@ -1698,7 +1678,7 @@ mod tests {
 
         // 去掉旧 root：重开仍能验（dual-signed），并重签为只剩新 root 签名。
         let service = IssuerKeyService::open(
-            &make_issue(&[path2.clone()]),
+            &make_issue(std::slice::from_ref(&path2)),
             None,
             Arc::new(RwLock::new(None)),
             Arc::new(RwLock::new(None)),

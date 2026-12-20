@@ -133,6 +133,7 @@ pub fn render_script(
 }
 
 /// 同 [`render_script`]，并带上 trust bundle 验签公钥与 issuer root 公钥（均为可选，公钥行格式）。
+#[allow(clippy::too_many_arguments)]
 pub fn render_script_with_trust(
     peer: &Peer,
     client_ca_pem: &str,

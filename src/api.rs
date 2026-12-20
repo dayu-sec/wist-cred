@@ -584,10 +584,10 @@ struct BundleQuery {
     format: Option<String>,
 }
 
-fn reason_from(value: Option<String>) -> Result<String, Response> {
+fn reason_from(value: Option<String>) -> Result<String, Denied> {
     let reason = value.unwrap_or_default().trim().to_string();
     if reason.chars().count() > MAX_REASON_CHARS {
-        return Err(err(
+        return Err(Denied::new(
             StatusCode::BAD_REQUEST,
             "invalid_reason",
             format!("reason must be at most {MAX_REASON_CHARS} characters"),
@@ -720,7 +720,7 @@ async fn create_trust_anchor(
     };
     let reason = match reason_from(query.reason) {
         Ok(reason) => reason,
-        Err(response) => return response,
+        Err(denied) => return denied.into_response(),
     };
     let Some(trust) = state.trust.as_ref() else {
         return trust_unavailable();
@@ -768,7 +768,7 @@ async fn replace_trust_anchor(
     };
     let reason = match reason_from(query.reason) {
         Ok(reason) => reason,
-        Err(response) => return response,
+        Err(denied) => return denied.into_response(),
     };
     if !body.id.is_empty() && body.id != id {
         return err(
@@ -816,7 +816,7 @@ async fn toggle_trust_anchor(
     };
     let mut reason = match reason_from(query.reason) {
         Ok(reason) => reason,
-        Err(response) => return response,
+        Err(denied) => return denied.into_response(),
     };
     if reason.is_empty() && !body.is_empty() {
         #[derive(Deserialize)]
@@ -827,7 +827,7 @@ async fn toggle_trust_anchor(
         match serde_json::from_slice::<ToggleBody>(&body) {
             Ok(parsed) => match reason_from(parsed.reason) {
                 Ok(parsed) => reason = parsed,
-                Err(response) => return response,
+                Err(denied) => return denied.into_response(),
             },
             Err(error) => {
                 return err(
@@ -890,7 +890,7 @@ async fn delete_trust_anchor(
     };
     let reason = match reason_from(query.reason) {
         Ok(reason) => reason,
-        Err(response) => return response,
+        Err(denied) => return denied.into_response(),
     };
     let Some(trust) = state.trust.as_ref() else {
         return trust_unavailable();
@@ -6657,7 +6657,7 @@ mod tests {
             .await;
         assert_eq!(status, StatusCode::OK, "{script}");
         assert!(script.contains("ISSUER_ROOT_PUB_LINE='ecdsa-p384-sha384:"));
-        assert!(script.contains(&root_pub));
+        assert!(script.contains(root_pub));
     }
 
     #[tokio::test]

@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.10.1-alpha] - 2026-12-20
+
+### Fixed
+
+- 修复 clippy `-D warnings` 门禁失败：
+  - `reason_from` 的 `Err` 改用小的 `Denied` 结构（消除 `result_large_err`）；
+  - 多处 `iter().any()` 改为 `contains()`；
+  - 去掉无意义的 `format!` 与测试里的多余借用 / `clone`；
+  - `render_script_with_trust` 标注 `too_many_arguments`。
+
+无行为变更。
+
 ## [0.10.0-alpha] - 2026-12-20
 
 ### 新增
