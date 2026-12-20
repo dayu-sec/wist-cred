@@ -30,7 +30,11 @@ pub struct RootRotationDone {
 #[derive(Debug)]
 pub enum RootRotationError {
     Unavailable,
-    UnsupportedPeers(Vec<String>),
+    UnsupportedPeers {
+        peers: Vec<String>,
+        kid: String,
+        generation: u64,
+    },
     Key(KeyError),
     Timeout {
         phase: &'static str,
@@ -44,12 +48,14 @@ impl RootRotationError {
     fn summary(&self) -> String {
         match self {
             Self::Unavailable => "issuer keyset is not configured".to_string(),
-            Self::UnsupportedPeers(peers) => {
-                format!(
-                    "peers have not reported root_rotation support: {}",
-                    peers.join(", ")
-                )
-            }
+            Self::UnsupportedPeers {
+                peers,
+                kid,
+                generation,
+            } => format!(
+                "issuer root {kid:?} was added (generation {generation}, dual-signed); cannot shrink old roots until peers are reachable and have reported root_rotation support: {}",
+                peers.join(", ")
+            ),
             Self::Key(error) => error.to_string(),
             Self::Timeout {
                 phase,
@@ -71,13 +77,23 @@ pub(crate) fn has_endpoint(peer: &crate::peers::Peer) -> bool {
         .is_some_and(|endpoint| !endpoint.is_empty())
 }
 
-pub(crate) fn unsupported_peers(state: &AppState) -> Vec<String> {
+pub(crate) fn blocking_finalize_peers(state: &AppState) -> Vec<String> {
     state
         .peers
         .list()
         .into_iter()
         .filter(has_endpoint)
-        .filter(|item| state.peers.trust_push(&item.name).root_rotation != Some(true))
+        .filter(|item| {
+            let status = state.peers.trust_push(&item.name);
+            // 已上报支持 root_rotation 的 peer 会进入等待确认（见 wait_for_peers_keyset_ack）。
+            if status.root_rotation == Some(true) {
+                return false;
+            }
+            // 可达且没上报支持（旧版 healthz 没字段 / 明确 false）的 peer 不消费 keyset / root，
+            // 收缩旧 root 对它没影响。
+            // 不可达 / 还没探测过的 peer 无法判断它是否依赖 keyset，保守阻塞。
+            !state.peers.health(&item.name).is_up()
+        })
         .map(|item| item.name)
         .collect()
 }
@@ -94,6 +110,9 @@ pub(crate) async fn wait_for_peers_keyset_ack(
             .list()
             .into_iter()
             .filter(has_endpoint)
+            // 只有会采纳 keyset 的 peer（root_rotation=true）才需要等它确认 generation；
+            // 旧版 / 未配置 keyset 的 peer 不消费 root，不需要等。
+            .filter(|item| state.peers.trust_push(&item.name).root_rotation == Some(true))
             .filter(|item| {
                 let status = state.peers.trust_push(&item.name);
                 status.issuer_keys_unsupported_endpoint.is_some()
@@ -127,13 +146,8 @@ pub async fn rotate_root(
     };
     let _gate = service.rotation_gate.lock().await;
 
-    let unsupported = unsupported_peers(state);
-    if !unsupported.is_empty() {
-        let error = RootRotationError::UnsupportedPeers(unsupported);
-        service.set_root_rotation_error(Some(error.summary()));
-        return Err(error);
-    }
-
+    // 1. 先加新 root（旧+新双签 keyset）：这一步是安全的、不依赖任何 peer，
+    //    旧 root 仍在 active 集合里，现有验证方不会被破坏。
     let rotation = match service.ensure_root_rotation(requested_kid) {
         Ok(rotation) => rotation,
         Err(error) => {
@@ -143,6 +157,19 @@ pub async fn rotate_root(
     };
     let kid = rotation.kid;
     let prepare_generation = service.generation();
+
+    // 2. 只有「收缩到只信新 root」才需要确认：不可达/未知 peer 阻塞；
+    //    可达的旧版 peer 不消费 keyset，不阻塞。
+    let blocking = blocking_finalize_peers(state);
+    if !blocking.is_empty() {
+        let error = RootRotationError::UnsupportedPeers {
+            peers: blocking,
+            kid: kid.clone(),
+            generation: prepare_generation,
+        };
+        service.set_root_rotation_error(Some(error.summary()));
+        return Err(error);
+    }
     // 若是从 `finalizing` 断点续跑（已收缩到新 root），等待阶段应按 finalize 上报。
     let prepare_phase = if service.root_rotation_phase() == "finalizing" {
         "finalize"
@@ -298,7 +325,7 @@ pub async fn scheduler_tick(state: &AppState, timeout: Duration, now: i64) -> Sc
                     service.root_rotation_phase()
                 );
             }
-            if let RootRotationError::UnsupportedPeers(peers) = error {
+            if let RootRotationError::UnsupportedPeers { peers, .. } = error {
                 return SchedulerStep::Unsupported(peers);
             }
             SchedulerStep::Failed(summary)

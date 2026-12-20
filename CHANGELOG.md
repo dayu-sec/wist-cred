@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.10.3-alpha] - 2026-12-21
+
+### 修复
+
+- 拆分「增加 root 公钥」与「收缩到新 root」：
+  - 新增 `POST /api/v1/issuer-keys/roots`：生成新 root + 旧/新双签 keyset（写进 roots 元数据），
+    **不检查 peer、不等确认**；已有 pending 时幂等返回（200）。
+  - `POST /api/v1/issuer-keys/rotate-root` 总是先把新 root 加上，再检查能否收缩；
+    有不可达 / 未探测过的 peer 时返回 409，但保留双 root 的 pending（安全）。
+  - 等确认只针对上报了 `root_rotation=true` 的 keyset 消费方；可达的旧版 peer（healthz 没上报
+    root 能力）不再阻塞收缩。
+  - 自动轮换到期先加 root（无前置条件），超时保留 pending，下个周期续跑。
+
 ## [0.10.2-alpha] - 2026-12-21
 
 ### 变更

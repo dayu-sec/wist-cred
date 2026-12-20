@@ -157,6 +157,8 @@ pub fn router(state: AppState) -> Router {
             "/api/v1/issuer-keys/rotate-trust-bundle",
             post(rotate_trust_bundle_key),
         )
+        // 只加新 root（双签 keyset）：不检查 peer、不等确认。
+        .route("/api/v1/issuer-keys/roots", post(add_issuer_root))
         .route("/api/v1/issuer-keys/rotate-root", post(rotate_issuer_root))
         .route("/api/v1/issuer-keys/{kid}/retire", post(retire_issuer_key))
         .route(
@@ -247,6 +249,7 @@ async fn landing() -> impl IntoResponse {
             "POST /api/v1/issuer-keys",
             "POST /api/v1/issuer-keys/{kid}/activate",
             "POST /api/v1/issuer-keys/rotate-trust-bundle",
+            "POST /api/v1/issuer-keys/roots",
             "POST /api/v1/issuer-keys/rotate-root",
             "POST /api/v1/issuer-keys/{kid}/retire",
             "GET  /enroll/{token}/join.sh",
@@ -1306,6 +1309,65 @@ async fn rotate_trust_bundle_key(
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct AddIssuerRootRequest {
+    #[serde(default)]
+    kid: Option<String>,
+}
+
+/// 增加一个新的 issuer root（旧+新双签 keyset，并在 roots 元数据里带上新公钥）。
+///
+/// 这一步**不检查 peer、不等确认**：旧 root 仍在 active 集合，正在验签的验证方不受影响。
+/// 「收缩到只信新 root」才需要 peer 确认（`POST /api/v1/issuer-keys/rotate-root`）。
+/// 已有 pending 的新 root 时幂等返回它（HTTP 200；新加返回 201）。
+async fn add_issuer_root(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<AddIssuerRootRequest>,
+) -> Response {
+    let operator = match authorize(&state.config, peer, &headers) {
+        Ok(operator) => operator,
+        Err(denied) => return denied.into_response(),
+    };
+    let Some(service) = state.issuer_keys.as_ref() else {
+        return issuer_keys_unavailable();
+    };
+    let was_pending = service.pending_root_rotation();
+    match service.ensure_root_rotation(body.kid.as_deref()) {
+        Ok(rotation) => {
+            let added = was_pending.as_deref() != Some(rotation.kid.as_str());
+            log::info!(
+                "event=IssuerRootAdded kid={} generation={} added={} operator={operator}",
+                rotation.kid,
+                rotation.generation,
+                added
+            );
+            let status = if added {
+                StatusCode::CREATED
+            } else {
+                StatusCode::OK
+            };
+            (
+                status,
+                Json(json!({
+                    "kid": rotation.kid,
+                    "added": added,
+                    "generation": rotation.generation,
+                    "roots": rotation.roots,
+                    "public_key_line": rotation.public_line,
+                    "root_kids": service.root_kids(),
+                    "root_rotation_pending": rotation.pending_new_kid,
+                    "root_rotation_phase": service.root_rotation_phase(),
+                })),
+            )
+                .into_response()
+        }
+        Err(error) => issuer_key_error(error),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RotateIssuerRootRequest {
     #[serde(default)]
     kid: Option<String>,
@@ -1367,15 +1429,21 @@ async fn rotate_issuer_root(
             .into_response()
         }
         Err(RootRotationError::Unavailable) => issuer_keys_unavailable(),
-        Err(RootRotationError::UnsupportedPeers(peers)) => ApiError::new(
+        Err(RootRotationError::UnsupportedPeers {
+            peers,
+            kid,
+            generation,
+        }) => ApiError::new(
             StatusCode::CONFLICT,
             "root_rotation_unsupported_by_peer",
             format!(
-                "cannot rotate issuer root: peers have not reported root_rotation support: {}",
+                "issuer root {kid:?} was added (generation {generation}, dual-signed); cannot shrink old roots: peers are unreachable or have not reported root_rotation support: {}",
                 peers.join(", ")
             ),
         )
         .with_field("peers", peers.join(","))
+        .with_field("kid", kid)
+        .with_field("generation", generation.to_string())
         .into_response(),
         Err(RootRotationError::Key(error)) => issuer_key_error(error),
         Err(RootRotationError::Timeout {
@@ -3608,6 +3676,7 @@ mod tests {
             "POST /api/v1/issuer-keys",
             "POST /api/v1/issuer-keys/{kid}/activate",
             "POST /api/v1/issuer-keys/rotate-trust-bundle",
+            "POST /api/v1/issuer-keys/roots",
             "POST /api/v1/issuer-keys/rotate-root",
             "POST /api/v1/issuer-keys/{kid}/retire",
             "GET  /enroll/{token}/join.sh",
@@ -6845,6 +6914,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn add_issuer_root_does_not_require_peers_or_wait() {
+        let harness = Harness::new()
+            .with_peer("wist-center", "center.internal")
+            .with_trust_signing()
+            .with_issuer_keys();
+
+        let (status, body) = harness
+            .call(
+                "POST",
+                "/api/v1/issuer-keys/roots",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                Some(json!({"kid": "root-2"})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert_eq!(body["added"], true);
+        assert_eq!(body["kid"], "root-2");
+        assert_eq!(body["generation"], 2);
+        assert_eq!(body["root_kids"], json!(["root-1", "root-2"]));
+        assert_eq!(body["root_rotation_pending"], "root-2");
+        assert_eq!(body["root_rotation_phase"], "preparing");
+        assert_eq!(body["roots"].as_array().expect("roots").len(), 2);
+        assert!(body["public_key_line"].as_str().is_some());
+
+        // 幂等：已有 pending 时再调一次不生成第二把，返回 200。
+        let (status, body) = harness
+            .call(
+                "POST",
+                "/api/v1/issuer-keys/roots",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                Some(json!({})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["added"], false);
+        assert_eq!(body["kid"], "root-2");
+        assert_eq!(body["generation"], 2);
+
+        // peer 仍不支持 root_rotation（能力未上报）也不影响：keyset 已双签、两把 root 都在。
+        let (_, keys) = harness
+            .call(
+                "GET",
+                "/api/v1/issuer-keys",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                None,
+            )
+            .await;
+        assert_eq!(keys["root_public_keys"].as_array().expect("roots").len(), 2);
+        assert_eq!(keys["roots"].as_array().expect("keyset roots").len(), 2);
+        assert_eq!(keys["signatures"].as_array().expect("signatures").len(), 2);
+    }
+
+    #[tokio::test]
     async fn rotate_issuer_root_requires_peer_capability_and_resumes_after_timeout() {
         let harness = Harness::new()
             .with_peer("wist-center", "center.internal")
@@ -6862,6 +6987,26 @@ mod tests {
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
         assert_eq!(body["error"]["code"], "root_rotation_unsupported_by_peer");
         assert_eq!(body["error"]["fields"]["peers"], "wist-center");
+        assert_eq!(body["error"]["fields"]["kid"], "root-2");
+        assert_eq!(body["error"]["fields"]["generation"], "2");
+
+        // 即便 peer 不支持，新 root 也已经加上（双 root 双签状态，安全）：
+        // 「加 root」不该被 peer 能力阻塞。
+        let (_, keys) = harness
+            .call(
+                "GET",
+                "/api/v1/issuer-keys",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                None,
+            )
+            .await;
+        assert_eq!(keys["generation"], 2);
+        assert_eq!(keys["root_rotation_pending"], "root-2");
+        assert_eq!(keys["root_rotation_phase"], "preparing");
+        assert_eq!(keys["root_public_keys"].as_array().expect("roots").len(), 2);
+        assert_eq!(keys["roots"].as_array().expect("keyset roots").len(), 2);
+        assert_eq!(keys["signatures"].as_array().expect("signatures").len(), 2);
 
         harness
             .state
@@ -6998,7 +7143,8 @@ mod tests {
         let step = scheduler_tick(&harness.state, Duration::from_secs(1), now + 7 * day - 1).await;
         assert_eq!(step, SchedulerStep::NotDue);
 
-        // 到期但 peer 尚未上报能力：拒绝开始，错误可观察。
+        // 到期但 peer 尚未上报能力：不阻塞「加 root」——新 root 已双签加入，
+        // 只是不能收缩旧 root（停在 pending，错误可观察）。
         let due = now + 7 * day;
         let step = scheduler_tick(&harness.state, Duration::from_secs(1), due).await;
         assert_eq!(
@@ -7014,8 +7160,10 @@ mod tests {
                 None,
             )
             .await;
-        assert_eq!(keys["generation"], 1);
-        assert!(keys["root_rotation_pending"].is_null());
+        assert_eq!(keys["generation"], 2);
+        assert_eq!(keys["root_rotation_phase"], "preparing");
+        assert_eq!(keys["root_rotation_pending"], keys["root_kids"][1]);
+        assert_eq!(keys["root_public_keys"].as_array().expect("roots").len(), 2);
         assert!(
             keys["root_rotation_last_error"]
                 .as_str()
