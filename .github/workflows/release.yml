@@ -67,7 +67,7 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # 2. 用 Linux 二进制构建并推送多架构 Docker 镜像（ghcr.io）
+  # 2. 用 Linux 二进制构建并推送多架构 Docker 镜像（ghcr.io + 腾讯云 TCR）
   docker:
     needs: [build-binaries]
     runs-on: ubuntu-24.04
@@ -100,21 +100,36 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # 国内镜像源（腾讯云 TCR）：国内服务器拉 ghcr.io 很慢，客户端改用 TCR 地址。
+      # 凭据在 TCR 控制台生成（访问凭证），存 GitHub Secrets：TCR_USERNAME / TCR_PASSWORD。
+      - name: Login to TCR
+        uses: docker/login-action@v3
+        with:
+          registry: dy-sec.tencentcloudcr.com
+          username: ${{ secrets.TCR_USERNAME }}
+          password: ${{ secrets.TCR_PASSWORD }}
+
       - name: Compute image tags
         id: meta
         run: |
           # 预发布 tag（v0.1.2-alpha / -beta / -rc …）只推该 tag，**不覆盖 :latest**：
           # 否则 :latest 会指向预发布产物，而 wist-cred-stack 是按固定 tag 拉镜像的。
+          # 两个源（ghcr / TCR）同进退。
           ghcr="ghcr.io/${{ github.repository }}"
-          tags="$ghcr:${{ github.ref_name }}"
+          tcr="dy-sec.tencentcloudcr.com/cloud/wist-cred"
+          tags="$(printf '%s\n%s' "$ghcr:${{ github.ref_name }}" "$tcr:${{ github.ref_name }}")"
           # 示例验证方：同包名 + `-example` 后缀（GHCR 只允许推本仓同名包，另起包名会被拒）。
-          example_tags="$ghcr:${{ github.ref_name }}-example"
+          example_tags="$(printf '%s\n%s' \
+            "$ghcr:${{ github.ref_name }}-example" \
+            "$tcr:${{ github.ref_name }}-example")"
           case "${{ github.ref_name }}" in
             *-*)
               ;;
             *)
               tags="$(printf '%s\n%s' "$tags" "$ghcr:latest")"
+              tags="$(printf '%s\n%s' "$tags" "$tcr:latest")"
               example_tags="$(printf '%s\n%s' "$example_tags" "$ghcr:latest-example")"
+              example_tags="$(printf '%s\n%s' "$example_tags" "$tcr:latest-example")"
               ;;
           esac
           printf 'tags<<__EOF__\n%s\n__EOF__\n' "$tags" >> "$GITHUB_OUTPUT"
