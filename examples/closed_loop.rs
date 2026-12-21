@@ -89,6 +89,7 @@ async fn main() -> anyhow::Result<()> {
             expiry_warn_days: 30,
             signing_key: None,
             include_issuer_keys_in_bundle: false,
+            pull_interval_seconds: 300,
         },
     };
 

@@ -102,6 +102,7 @@ async fn start_with(tag: &str, with_endpoint: bool) -> Harness {
             store_path: dir.join("trust-anchors.json"),
             expiry_warn_days: 30,
             include_issuer_keys_in_bundle: false,
+            pull_interval_seconds: 300,
             signing_key: None,
         },
     };

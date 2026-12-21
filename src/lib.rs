@@ -17,5 +17,6 @@ pub mod peers;
 pub mod push;
 pub mod store;
 pub mod trust;
+pub mod trust_pull;
 pub mod trust_push;
 pub mod version;

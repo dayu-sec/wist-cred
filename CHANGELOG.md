@@ -1,5 +1,31 @@
 # Changelog
 
+## [0.11.0-alpha] - 2026-12-21
+
+### 新增：主动拉取认证系统的信任证书
+
+- 新增 `POST /api/v1/peers/{name}/trust-anchors/pull`（手动触发）与后台自动拉取：
+  - 启动首轮、`/healthz` 的 `trust_anchors_revision` 变化/恢复上线、周期对账（`[trust].pull_interval_seconds`，
+    默认 300s，0=关闭自动，仍可手动触发）；
+  - 通过已有 mTLS 通道 `GET {peer_origin}/api/v1/internal/trust-anchors` 拉取；
+  - 拉到的锚一律落候选 `enabled=false`，不自动替换/启用已启用锚；归属校验防止跨 service/来源覆盖；
+  - `GET /api/v1/peers` 新增 `trust_anchors` 拉取状态（supported / revision / 上次成功/失败 / 触发源）。
+- 服务侧持券上报（`POST /enroll/{ticket}/trust-anchors`）现在允许无 SAN 的 CA 证书上报，
+  仍落候选且 `hosts` 绑定 `peer.host`；叶子证书 SAN 校验不变。
+
+### 修复
+
+- 拉取响应格式错误/超限时正确累加失败次数并指数退避（30s→600s），并标记端点受支持；
+- 对端 404/405 抑制自动重试，对端升级后 `/healthz` 声明支持或换收数地址时自动解除抑制；
+- 拉取 404 的错误文案不再误报为“收数地址缺推送路径”；
+- 删除/重建同名认证系统时清理旧的拉取状态。
+
+### 测试
+
+- 新增 `tests/trust_pull_e2e.rs`（真实 TLS mock peer）：拉取落候选幂等、404 抑制与手动重试、
+  响应异常退避、超限拒收、部分失败与归属保护、无地址/未知系统；
+- 新增 API/状态机单测：手动拉取鉴权/404/503、CA 无 SAN 上报、心跳状态与删除清理。
+
 ## [0.10.6-alpha] - 2026-12-21
 
 ### 变更

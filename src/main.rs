@@ -258,6 +258,32 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
+    // 信任锚主动拉取：启动首轮 / 心跳变化 / 周期对账 / 手动 API 共用一条执行路径。
+    if let Some(pusher) = push.clone() {
+        let pull_interval = config.trust.pull_interval_seconds;
+        if pull_interval > 0 {
+            let peers_for_pull = peers.clone();
+            let trust_for_pull = trust.clone();
+            tokio::spawn(async move {
+                wist_cred::trust_pull::run(
+                    pusher,
+                    peers_for_pull,
+                    trust_for_pull,
+                    5,
+                    pull_interval,
+                )
+                .await;
+            });
+            log::info!(
+                "trust anchor pull enabled: interval={pull_interval}s (heartbeat/startup on demand)"
+            );
+        } else {
+            log::info!(
+                "trust anchor automatic pull disabled (trust.pull_interval_seconds = 0); manual API remains available"
+            );
+        }
+    }
+
     let app = api::router(state);
 
     let listener = tokio::net::TcpListener::bind(&config.server.listen_addr)
@@ -330,6 +356,21 @@ async fn heartbeat_loop(pusher: Arc<Pusher>, peers: Arc<PeerRegistry>, seconds: 
                             item.supported_algs = algs;
                             item.bundle_issuer_keys = bundle_issuer_keys;
                             item.root_rotation = root_rotation;
+                        });
+                        let trust_anchors_supported = health
+                            .get("trust_anchors_supported")
+                            .and_then(Value::as_bool);
+                        let trust_anchors_revision = health
+                            .get("trust_anchors_revision")
+                            .and_then(Value::as_str)
+                            .map(str::to_string);
+                        let recovered = !previous.is_up();
+                        peers.update_trust_anchor_pull(&peer.name, |item| {
+                            item.note_health(
+                                trust_anchors_supported,
+                                trust_anchors_revision,
+                                recovered,
+                            );
                         });
                     }
                     peers.set_health(

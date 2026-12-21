@@ -51,6 +51,8 @@ pub struct TrustConfig {
     pub expiry_warn_days: u64,
     /// 长期方案开关：bundle 内嵌 root 签名的 `issuer_keys`（默认关，升级阶段再开）。
     pub include_issuer_keys_in_bundle: bool,
+    /// 主动拉取认证系统信任锚的周期（秒）；0 = 关闭后台自动拉取（仍可手动触发）。
+    pub pull_interval_seconds: u64,
     /// trust bundle 签名钥（P-384 起步；独立于 credential 签名钥）。
     pub signing_key: Option<BundleKeyConfig>,
 }
@@ -442,6 +444,8 @@ struct RawTrust {
     expiry_warn_days: u64,
     #[serde(default)]
     include_issuer_keys_in_bundle: bool,
+    #[serde(default = "default_trust_pull_interval")]
+    pull_interval_seconds: u64,
 }
 
 impl Default for RawTrust {
@@ -450,8 +454,13 @@ impl Default for RawTrust {
             store_path: default_trust_store_path(),
             expiry_warn_days: default_expiry_warn_days(),
             include_issuer_keys_in_bundle: false,
+            pull_interval_seconds: default_trust_pull_interval(),
         }
     }
+}
+
+fn default_trust_pull_interval() -> u64 {
+    300
 }
 
 fn default_trust_store_path() -> PathBuf {
@@ -973,6 +982,7 @@ impl RawConfig {
                 store_path: PathBuf::from(trust_store),
                 expiry_warn_days: self.trust.expiry_warn_days,
                 include_issuer_keys_in_bundle: self.trust.include_issuer_keys_in_bundle,
+                pull_interval_seconds: self.trust.pull_interval_seconds,
                 signing_key: bundle_signing,
             },
         })
@@ -1014,6 +1024,7 @@ mod tests {
         assert_eq!(config.issue.max_ttl_seconds, 30 * 24 * 60 * 60);
         assert!(config.push.is_none());
         assert_eq!(config.onboarding.heartbeat_seconds, 30);
+        assert_eq!(config.trust.pull_interval_seconds, 300);
         assert_eq!(config.onboarding.script_ttl_seconds, 900);
     }
 

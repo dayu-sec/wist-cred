@@ -112,7 +112,11 @@ impl fmt::Display for PushError {
                 code,
                 message,
             } => {
-                write!(f, "push {action} to {peer} rejected: HTTP {status}")?;
+                if *action == "pull-trust-anchors" {
+                    write!(f, "pull trust anchors from {peer} rejected: HTTP {status}")?;
+                } else {
+                    write!(f, "push {action} to {peer} rejected: HTTP {status}")?;
+                }
                 if let Some(code) = code {
                     write!(f, " ({code})")?;
                 }
@@ -120,15 +124,24 @@ impl fmt::Display for PushError {
                     write!(f, " {message}")?;
                 }
                 if *status == 404 {
-                    // 404 几乎总是收数地址没带路径：`probe_url` 会把路径剔掉（`origin + /healthz`），
-                    // 所以那种地址**探活是绿的**，只有推送会 404。不点名的话现场只能看到一句
-                    // `404 Not Found`（本地联调就是这么被坑了一次）。
-                    write!(
-                        f,
-                        "; endpoint {endpoint:?} did not match the verifier's push route — \
-                         it must include the push path (e.g. {})",
-                        crate::peers::DEFAULT_PUSH_PATH
-                    )?;
+                    if *action == "pull-trust-anchors" {
+                        // 拉取是 cred 自己拼的固定路由，404 = 对端版本没有这个端点，
+                        // 不能说成“收数地址缺推送路径”。
+                        write!(
+                            f,
+                            "; endpoint {endpoint:?} does not serve GET /api/v1/internal/trust-anchors"
+                        )?;
+                    } else {
+                        // 404 几乎总是收数地址没带路径：`probe_url` 会把路径剔掉（`origin + /healthz`），
+                        // 所以那种地址**探活是绿的**，只有推送会 404。不点名的话现场只能看到一句
+                        // `404 Not Found`（本地联调就是这么被坑了一次）。
+                        write!(
+                            f,
+                            "; endpoint {endpoint:?} did not match the verifier's push route — \
+                             it must include the push path (e.g. {})",
+                            crate::peers::DEFAULT_PUSH_PATH
+                        )?;
+                    }
                 }
                 Ok(())
             }
@@ -137,8 +150,23 @@ impl fmt::Display for PushError {
                 peer,
                 endpoint,
                 detail,
-            } => write!(f, "push {action} to {peer} ({endpoint}) failed: {detail}"),
-            Self::Internal { action, detail } => write!(f, "push {action} failed: {detail}"),
+            } => {
+                if *action == "pull-trust-anchors" {
+                    write!(
+                        f,
+                        "pull trust anchors from {peer} ({endpoint}) failed: {detail}"
+                    )
+                } else {
+                    write!(f, "push {action} to {peer} ({endpoint}) failed: {detail}")
+                }
+            }
+            Self::Internal { action, detail } => {
+                if *action == "pull-trust-anchors" {
+                    write!(f, "pull trust anchors failed: {detail}")
+                } else {
+                    write!(f, "push {action} failed: {detail}")
+                }
+            }
         }
     }
 }
@@ -403,6 +431,30 @@ impl Pusher {
         let status = response.status();
         let text = response.text().await.unwrap_or_default();
         Err(rejected("revoke", peer, url, status, &text))
+    }
+
+    /// 从认证系统拉取它当前提供的信任锚（GET）。返回响应 JSON（`revision` / `anchors`）。
+    ///
+    /// 走同一套 mTLS：cred 出示 CA-I 客户端证书，对端服务器证书由 CA-S 校。
+    pub async fn pull_trust_anchors(&self, peer: &str, url: &str) -> Result<Value, PushError> {
+        let action = "pull-trust-anchors";
+        let response = self
+            .client
+            .get(url)
+            .header("accept", "application/json")
+            .timeout(self.timeout)
+            .send()
+            .await
+            .map_err(|error| unreachable(action, peer, url, &error))?;
+        let status = response.status();
+        let text = response.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(rejected(action, peer, url, status, &text));
+        }
+        serde_json::from_str::<Value>(&text).map_err(|error| PushError::Internal {
+            action,
+            detail: format!("invalid JSON from {url}: {error}"),
+        })
     }
 
     /// 推送当前签好名的 trust bundle（PUT）。返回对端的 JSON 响应（`revision/accepted/applied`）。
@@ -713,5 +765,23 @@ mod tests {
         };
         let text = error.to_string();
         assert!(text.contains("push path"), "got: {text}");
+    }
+
+    #[test]
+    fn a_pull_404_points_at_the_pull_route_not_the_push_path() {
+        let error = PushError::Rejected {
+            action: "pull-trust-anchors",
+            peer: "p".into(),
+            endpoint: "https://x/api/v1/internal/trust-anchors".into(),
+            status: 404,
+            code: None,
+            message: "not found".into(),
+        };
+        let text = error.to_string();
+        assert!(
+            text.contains("GET /api/v1/internal/trust-anchors"),
+            "got: {text}"
+        );
+        assert!(!text.contains("push path"), "got: {text}");
     }
 }

@@ -181,6 +181,71 @@ pub struct TrustPushStatus {
     pub issuer_keys_unsupported_endpoint: Option<String>,
 }
 
+/// 从认证系统主动拉取信任锚的状态（只活在内存里）。
+///
+/// 与 `TrustPushStatus` 对应：那边是 cred→peer 的推送，这边是 cred←peer 的拉取。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TrustAnchorPullStatus {
+    /// peer 是否支持 `GET /api/v1/internal/trust-anchors`；`None` = 还没试过。
+    pub supported: Option<bool>,
+    /// peer `/healthz` 通报的 `trust_anchors_revision`（用于变化检测）。
+    pub remote_revision: Option<String>,
+    /// 上一次成功拉取到的 revision。
+    pub last_applied_revision: Option<String>,
+    /// 上一次成功拉取到的锚数量。
+    pub anchors: usize,
+    pub last_attempt_at: Option<i64>,
+    pub last_success_at: Option<i64>,
+    pub last_error: Option<String>,
+    /// 最近一次成功拉取的触发源（startup / heartbeat / scheduled / manual）。
+    pub last_trigger: Option<String>,
+    /// 是否已排队等下一轮 tick 立即拉一次（心跳变化 / 端点变更）。
+    #[serde(skip)]
+    pub needs_pull: bool,
+    /// 上次失败后的重试时间（Unix 秒）；退避用。
+    #[serde(skip)]
+    pub next_retry_at: Option<i64>,
+    /// 对某个 URL 返回 404/405 时记住它：同一 endpoint 下不再重试。
+    #[serde(skip)]
+    pub unsupported_endpoint: Option<String>,
+    /// 连续失败次数（退避用；成功后清零）。
+    #[serde(skip)]
+    pub consecutive_failures: u32,
+}
+
+impl TrustAnchorPullStatus {
+    /// 用一次 `/healthz` 探测结果更新状态：上报的 revision 变了、刚恢复上线、
+    /// 或对端从“不支持/未探过”变成支持时置 `needs_pull`，并解除之前的 404 抑制。
+    pub fn note_health(
+        &mut self,
+        supported: Option<bool>,
+        revision: Option<String>,
+        recovered: bool,
+    ) -> bool {
+        let was_supported = self.supported;
+        if let Some(supported) = supported {
+            self.supported = Some(supported);
+        }
+        let now_supported = supported == Some(true);
+        let became_supported = now_supported && was_supported != Some(true);
+        let revision_changed = revision
+            .as_deref()
+            .is_some_and(|revision| self.remote_revision.as_deref() != Some(revision));
+        if let Some(revision) = revision
+            && revision_changed
+        {
+            self.remote_revision = Some(revision);
+        }
+        if now_supported && (became_supported || revision_changed || recovered) {
+            // 对端升级后同一端点开始支持拉取：之前的 404 抑制作废。
+            self.unsupported_endpoint = None;
+            self.needs_pull = true;
+            return true;
+        }
+        false
+    }
+}
+
 /// 注册表。读多写少；探测每 N 秒刷一次健康状态。
 pub struct PeerRegistry {
     path: PathBuf,
@@ -191,6 +256,7 @@ struct State {
     peers: BTreeMap<String, Peer>,
     health: BTreeMap<String, Health>,
     trust: BTreeMap<String, TrustPushStatus>,
+    trust_anchor_pull: BTreeMap<String, TrustAnchorPullStatus>,
     /// 墓碑：删掉的名字，`import_dir` 跳过它们（见 `FileData::removed`）。
     removed: BTreeSet<String>,
     revision: u64,
@@ -240,6 +306,7 @@ impl PeerRegistry {
                 peers,
                 health: BTreeMap::new(),
                 trust: BTreeMap::new(),
+                trust_anchor_pull: BTreeMap::new(),
                 removed: data.removed.into_iter().collect(),
                 revision: data.revision,
             }),
@@ -405,6 +472,24 @@ impl PeerRegistry {
     pub fn update_trust_push(&self, name: &str, update: impl FnOnce(&mut TrustPushStatus)) {
         let mut state = self.lock();
         let status = state.trust.entry(name.to_string()).or_default();
+        update(status);
+    }
+
+    pub fn trust_anchor_pull(&self, name: &str) -> TrustAnchorPullStatus {
+        self.lock()
+            .trust_anchor_pull
+            .get(name)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn update_trust_anchor_pull(
+        &self,
+        name: &str,
+        update: impl FnOnce(&mut TrustAnchorPullStatus),
+    ) {
+        let mut state = self.lock();
+        let status = state.trust_anchor_pull.entry(name.to_string()).or_default();
         update(status);
     }
 
@@ -578,6 +663,7 @@ impl PeerRegistry {
         let was_removed = state.removed.insert(name.to_string());
         state.health.remove(name);
         state.trust.remove(name);
+        state.trust_anchor_pull.remove(name);
         state.revision += 1;
         let snapshot = snapshot(&state);
         if let Err(error) = write(&self.path, &snapshot) {
@@ -1852,6 +1938,50 @@ mod tests {
                 .as_deref(),
             Some("./identity/center/cred")
         );
+    }
+
+    #[test]
+    fn trust_anchor_pull_status_follows_health_and_clears_404_suppression() {
+        // 旧 peer：不支持拉取端点，被 404 抑制。
+        let mut status = TrustAnchorPullStatus {
+            supported: Some(false),
+            unsupported_endpoint: Some("https://p/api/v1/internal/trust-anchors".into()),
+            ..Default::default()
+        };
+        assert!(status.note_health(Some(true), Some("rev1".into()), false));
+        assert!(status.needs_pull, "对端开始支持拉取就要立刻排一次");
+        assert!(status.unsupported_endpoint.is_none(), "404 抑制要解除");
+        status.needs_pull = false;
+
+        // 心跳 revision 没变：不再重复排拉取。
+        assert!(!status.note_health(Some(true), Some("rev1".into()), false));
+        assert!(!status.needs_pull);
+
+        // revision 变化 / 恢复上线：都要排一次。
+        assert!(status.note_health(Some(true), Some("rev2".into()), false));
+        assert_eq!(status.remote_revision.as_deref(), Some("rev2"));
+        status.needs_pull = false;
+        assert!(status.note_health(Some(true), Some("rev2".into()), true));
+        status.needs_pull = false;
+
+        // 没有 revision 声明的旧 peer：不支持告警不触发拉取。
+        assert!(!status.note_health(None, None, false));
+        assert!(!status.needs_pull);
+    }
+
+    #[test]
+    fn removing_a_peer_clears_its_pull_status() {
+        let dir = TempDir::new();
+        let reg = registry(&dir);
+        reg.create(new_peer("wist-center"), "alice").unwrap();
+        reg.update_trust_anchor_pull("wist-center", |status| {
+            status.supported = Some(false);
+            status.last_error = Some("old peer".into());
+        });
+        reg.remove("wist-center").unwrap();
+        let status = reg.trust_anchor_pull("wist-center");
+        assert_eq!(status.supported, None);
+        assert!(status.last_error.is_none());
     }
 
     #[test]

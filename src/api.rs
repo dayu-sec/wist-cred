@@ -122,6 +122,11 @@ pub fn router(state: AppState) -> Router {
         // 删除认证系统：只从注册表里去掉（不再推、不再探），它已签发的凭据**不**跟着吊销。
         .route("/api/v1/peers/{name}", delete(delete_peer))
         .route("/api/v1/peers/{name}/endpoint", post(set_peer_endpoint))
+        // 手动拉取信任锚（与后台自动拉取共用同一执行路径；同步返回本轮结果）。
+        .route(
+            "/api/v1/peers/{name}/trust-anchors/pull",
+            post(pull_peer_trust_anchors),
+        )
         .route(
             "/api/v1/trust-anchors",
             get(list_trust_anchors).post(create_trust_anchor),
@@ -235,6 +240,7 @@ async fn landing() -> impl IntoResponse {
             "GET  /api/v1/peers",
             "POST /api/v1/peers",
             "POST /api/v1/peers/{name}/endpoint",
+            "POST /api/v1/peers/{name}/trust-anchors/pull",
             "DELETE /api/v1/peers/{name}",
             "POST /api/v1/peers/{name}/enrollment-tickets",
             "GET  /api/v1/trust-anchors",
@@ -298,6 +304,7 @@ async fn list_peers(
                 item,
                 &state.peers.health(&item.name),
                 &state.peers.trust_push(&item.name),
+                &state.peers.trust_anchor_pull(&item.name),
             )
         })
         .collect();
@@ -312,7 +319,12 @@ async fn list_peers(
     .into_response()
 }
 
-fn peer_view(peer: &Peer, health: &Health, trust_push: &crate::peers::TrustPushStatus) -> Value {
+fn peer_view(
+    peer: &Peer,
+    health: &Health,
+    trust_push: &crate::peers::TrustPushStatus,
+    trust_anchor_pull: &crate::peers::TrustAnchorPullStatus,
+) -> Value {
     let (state, last_seen_at, latency_ms, last_error) = match health {
         // 不是“还没探过”，而是**永远探不到**：没有地址就没法探、也没法推。
         // 必须说成一条可处理的错误 —— 否则它会安静地停在“未探测”，
@@ -358,6 +370,16 @@ fn peer_view(peer: &Peer, health: &Health, trust_push: &crate::peers::TrustPushS
             "supported_algs": trust_push.supported_algs,
             "root_rotation": trust_push.root_rotation,
             "last_error": trust_push.issuer_keys_error,
+        },
+        "trust_anchors": {
+            "supported": trust_anchor_pull.supported,
+            "remote_revision": trust_anchor_pull.remote_revision,
+            "last_applied_revision": trust_anchor_pull.last_applied_revision,
+            "anchors": trust_anchor_pull.anchors,
+            "last_attempt_at": trust_anchor_pull.last_attempt_at,
+            "last_success_at": trust_anchor_pull.last_success_at,
+            "last_error": trust_anchor_pull.last_error,
+            "last_trigger": trust_anchor_pull.last_trigger,
         },
     })
 }
@@ -426,6 +448,7 @@ async fn create_peer(
                     &created,
                     &state.peers.health(&created.name),
                     &state.peers.trust_push(&created.name),
+                    &state.peers.trust_anchor_pull(&created.name),
                 )),
             )
                 .into_response()
@@ -448,6 +471,52 @@ async fn create_peer(
                 "failed to persist the peer",
             )
         }
+    }
+}
+
+/// 手动触发一次信任锚拉取（同步返回本轮结果；与后台自动拉取走同一条 `trust_pull::pull_peer`）。
+async fn pull_peer_trust_anchors(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    AxumPath(name): AxumPath<String>,
+) -> Response {
+    if let Err(denied) = authorize(&state.config, peer, &headers) {
+        return denied.into_response();
+    }
+    if !state.peers.contains(&name) {
+        return err(
+            StatusCode::NOT_FOUND,
+            "unknown_peer",
+            format!("no auth system named {name:?}"),
+        );
+    }
+    let Some(trust) = state.trust.as_ref() else {
+        return trust_unavailable();
+    };
+    let Some(pusher) = state.push.as_ref() else {
+        return err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "push_not_configured",
+            "pulling trust anchors needs the mTLS client ([push]) configured",
+        );
+    };
+    match crate::trust_pull::pull_peer(pusher, &state.peers, trust, &name, "manual").await {
+        Ok(outcome) => Json(crate::trust_pull::outcome_json(&name, &outcome)).into_response(),
+        Err(crate::trust_pull::PullError::NoEndpoint) => err(
+            StatusCode::CONFLICT,
+            "peer_has_no_endpoint",
+            format!("auth system {name:?} has no registered endpoint to pull from"),
+        ),
+        Err(crate::trust_pull::PullError::Unsupported(detail)) => err(
+            StatusCode::CONFLICT,
+            "trust_anchors_pull_unsupported",
+            detail,
+        ),
+        Err(
+            crate::trust_pull::PullError::InvalidResponse(detail)
+            | crate::trust_pull::PullError::Failed(detail),
+        ) => err(StatusCode::BAD_GATEWAY, "trust_anchors_pull_failed", detail),
     }
 }
 
@@ -478,10 +547,18 @@ async fn set_peer_endpoint(
                 updated.name,
                 updated.endpoint
             );
+            if updated.endpoint.is_some() {
+                // 换地址 = 换了一个拉取对象：旧错误 / 支持结论 / 抑制记录全部作废。
+                state.peers.update_trust_anchor_pull(&updated.name, |item| {
+                    *item = crate::peers::TrustAnchorPullStatus::default();
+                    item.needs_pull = true;
+                });
+            }
             Json(peer_view(
                 &updated,
                 &state.peers.health(&updated.name),
                 &state.peers.trust_push(&updated.name),
+                &state.peers.trust_anchor_pull(&updated.name),
             ))
             .into_response()
         }
@@ -1663,7 +1740,7 @@ async fn get_trust_bundle(
     }
 }
 
-fn candidate_id_for_peer(service: &str) -> String {
+pub(crate) fn candidate_id_for_peer(service: &str) -> String {
     let mut out = String::from("peer-");
     for ch in service.chars() {
         let ch = ch.to_ascii_lowercase();
@@ -1738,18 +1815,26 @@ async fn report_enroll_trust_anchor(
         );
     };
     let host = host.to_ascii_lowercase();
-    let san_names = match certificate_dns_names(&body.pem) {
-        Ok(names) => names,
-        Err(error) => return trust_error_response(TrustError::from(error), body.id.as_deref()),
-    };
-    if !san_names.iter().any(|name| name == &host) {
-        return err(
-            StatusCode::CONFLICT,
-            "trust_anchor_host_unregistered",
-            format!(
-                "reported certificate SAN {san_names:?} does not include the registered host {host:?}"
-            ),
-        );
+    // 叶子证书必须确实是给这台已登记主机的（SAN 必须包含 peer.host）。
+    // CA 证书（如站点私有 Control Center CA）通常没有 SAN，不能拿这条卡它：
+    // CA 仍只能落候选 `enabled=false`（管理员启用才进 trust bundle），归属由
+    // `service = ticket.peer` + `hosts = [peer.host]` 绑定。
+    if body.kind == AnchorKind::Leaf {
+        let san_names = match certificate_dns_names(&body.pem) {
+            Ok(names) => names,
+            Err(error) => {
+                return trust_error_response(TrustError::from(error), body.id.as_deref());
+            }
+        };
+        if !san_names.iter().any(|name| name == &host) {
+            return err(
+                StatusCode::CONFLICT,
+                "trust_anchor_host_unregistered",
+                format!(
+                    "reported certificate SAN {san_names:?} does not include the registered host {host:?}"
+                ),
+            );
+        }
     }
     let (sha256, _, _, _, _, _) = match inspect_bundle_pem(&body.pem) {
         Ok(values) => values,
@@ -3322,6 +3407,7 @@ mod tests {
                     store_path: dir.path.join("trust-anchors.json"),
                     expiry_warn_days: 30,
                     include_issuer_keys_in_bundle: false,
+                    pull_interval_seconds: 300,
                     signing_key: None,
                 },
             };
@@ -3683,6 +3769,7 @@ mod tests {
             "GET  /api/v1/peers",
             "POST /api/v1/peers",
             "POST /api/v1/peers/{name}/endpoint",
+            "POST /api/v1/peers/{name}/trust-anchors/pull",
             "DELETE /api/v1/peers/{name}",
             "POST /api/v1/peers/{name}/enrollment-tickets",
             "GET  /api/v1/trust-anchors",
@@ -6418,6 +6505,99 @@ mod tests {
             .find(|item| item["name"] == "wist-center")
             .expect("wist-center");
         assert_eq!(peer["trust_bundle"]["bundle_issuer_keys"], true);
+    }
+
+    #[tokio::test]
+    async fn enroll_trust_anchor_report_accepts_ca_without_san() {
+        let harness = Harness::new()
+            .with_peer("wist-center", "center.internal")
+            .with_signer();
+        let (status, ticket_body) = harness
+            .call(
+                "POST",
+                "/api/v1/peers/wist-center/enrollment-tickets",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{ticket_body}");
+        let token = ticket_body["ticket"].as_str().expect("ticket").to_string();
+        let uri = format!("/enroll/{token}/trust-anchors");
+
+        // 无 SAN 的 CA 证书可上报，落为候选（enabled=false），hosts 仍绑定 peer.host。
+        let ca = self_signed_cert("WarpInsight Control Center CA", true, &[]);
+        let (status, body) = harness
+            .call(
+                "POST",
+                &uri,
+                None,
+                "127.0.0.1",
+                Some(json!({ "kind": "ca", "pem": ca })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert_eq!(body["kind"], "ca");
+        assert_eq!(body["service"], "wist-center");
+        assert_eq!(body["hosts"], json!(["center.internal"]));
+        assert!(!body["enabled"].as_bool().unwrap_or(true));
+        assert_eq!(body["source"], "peer");
+
+        // 含私钥的 PEM 仍被拒绝。
+        let (status, body) = harness
+            .call(
+                "POST",
+                &uri,
+                None,
+                "127.0.0.1",
+                Some(json!({
+                    "kind": "ca",
+                    "pem": "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----"
+                })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["code"], "trust_anchor_private_key_rejected");
+    }
+
+    #[tokio::test]
+    async fn pull_trust_anchors_requires_auth_and_an_unknown_peer_is_404() {
+        let harness = Harness::new().with_peer("wist-center", "center.internal");
+        let (status, body) = harness
+            .call(
+                "POST",
+                "/api/v1/peers/wist-center/trust-anchors/pull",
+                None,
+                "127.0.0.1",
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+
+        let (status, body) = harness
+            .call(
+                "POST",
+                "/api/v1/peers/nope/trust-anchors/pull",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body["error"]["code"], "unknown_peer");
+
+        // 测试 harness 未配 [push]：返回可行动的 503，而不是 500。
+        let (status, body) = harness
+            .call(
+                "POST",
+                "/api/v1/peers/wist-center/trust-anchors/pull",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert_eq!(body["error"]["code"], "push_not_configured");
     }
 
     #[tokio::test]
