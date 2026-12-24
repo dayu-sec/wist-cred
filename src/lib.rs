@@ -16,6 +16,7 @@ pub mod issuer_root_rotation;
 pub mod onboarding;
 pub mod peers;
 pub mod push;
+pub mod schema_pull;
 pub mod secrets;
 pub mod store;
 pub mod trust;

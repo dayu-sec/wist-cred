@@ -246,6 +246,58 @@ impl TrustAnchorPullStatus {
     }
 }
 
+/// 集合定义表拉取状态（只活在内存里）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SecretSchemaPullStatus {
+    pub supported: Option<bool>,
+    pub remote_revision: Option<String>,
+    pub last_applied_revision: Option<String>,
+    pub collections: usize,
+    pub last_attempt_at: Option<i64>,
+    pub last_success_at: Option<i64>,
+    pub last_error: Option<String>,
+    pub last_trigger: Option<String>,
+    #[serde(skip)]
+    pub needs_pull: bool,
+    #[serde(skip)]
+    pub next_retry_at: Option<i64>,
+    #[serde(skip)]
+    pub unsupported_endpoint: Option<String>,
+    #[serde(skip)]
+    pub consecutive_failures: u32,
+}
+
+impl SecretSchemaPullStatus {
+    /// `/healthz` 上报能力/revision 变化、刚恢复上线时排队立即拉一次。
+    pub fn note_health(
+        &mut self,
+        supported: Option<bool>,
+        revision: Option<String>,
+        recovered: bool,
+    ) -> bool {
+        let was_supported = self.supported;
+        if let Some(supported) = supported {
+            self.supported = Some(supported);
+        }
+        let now_supported = supported == Some(true);
+        let became_supported = now_supported && was_supported != Some(true);
+        let revision_changed = revision
+            .as_deref()
+            .is_some_and(|revision| self.remote_revision.as_deref() != Some(revision));
+        if let Some(revision) = revision
+            && revision_changed
+        {
+            self.remote_revision = Some(revision);
+        }
+        if now_supported && (became_supported || revision_changed || recovered) {
+            self.unsupported_endpoint = None;
+            self.needs_pull = true;
+            return true;
+        }
+        false
+    }
+}
+
 /// 注册表。读多写少；探测每 N 秒刷一次健康状态。
 pub struct PeerRegistry {
     path: PathBuf,
@@ -257,6 +309,7 @@ struct State {
     health: BTreeMap<String, Health>,
     trust: BTreeMap<String, TrustPushStatus>,
     trust_anchor_pull: BTreeMap<String, TrustAnchorPullStatus>,
+    secret_schema_pull: BTreeMap<String, SecretSchemaPullStatus>,
     /// 墓碑：删掉的名字，`import_dir` 跳过它们（见 `FileData::removed`）。
     removed: BTreeSet<String>,
     revision: u64,
@@ -307,6 +360,7 @@ impl PeerRegistry {
                 health: BTreeMap::new(),
                 trust: BTreeMap::new(),
                 trust_anchor_pull: BTreeMap::new(),
+                secret_schema_pull: BTreeMap::new(),
                 removed: data.removed.into_iter().collect(),
                 revision: data.revision,
             }),
@@ -493,6 +547,27 @@ impl PeerRegistry {
         update(status);
     }
 
+    pub fn secret_schema_pull(&self, name: &str) -> SecretSchemaPullStatus {
+        self.lock()
+            .secret_schema_pull
+            .get(name)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn update_secret_schema_pull(
+        &self,
+        name: &str,
+        update: impl FnOnce(&mut SecretSchemaPullStatus),
+    ) {
+        let mut state = self.lock();
+        let status = state
+            .secret_schema_pull
+            .entry(name.to_string())
+            .or_default();
+        update(status);
+    }
+
     /// 新建一个认证系统。
     ///
     /// **名称必填，收数地址可选**：自注册（`cred-peer` 初始化）会带着地址进来；
@@ -664,6 +739,7 @@ impl PeerRegistry {
         state.health.remove(name);
         state.trust.remove(name);
         state.trust_anchor_pull.remove(name);
+        state.secret_schema_pull.remove(name);
         state.revision += 1;
         let snapshot = snapshot(&state);
         if let Err(error) = write(&self.path, &snapshot) {

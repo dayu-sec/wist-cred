@@ -33,7 +33,7 @@
 //!
 //! 私钥永远不上送：X 在本机生成密钥对，只交 CSR（只含公钥），本服务按 CSR 签。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -153,6 +153,11 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/v1/peers/{name}/trust-anchors/pull",
             post(pull_peer_trust_anchors),
+        )
+        .route("/api/v1/secret-schemas", get(list_secret_schemas))
+        .route(
+            "/api/v1/peers/{name}/secret-schema/pull",
+            post(pull_peer_secret_schema),
         )
         .route(
             "/api/v1/trust-anchors",
@@ -332,6 +337,7 @@ async fn list_peers(
                 &state.peers.health(&item.name),
                 &state.peers.trust_push(&item.name),
                 &state.peers.trust_anchor_pull(&item.name),
+                &state.peers.secret_schema_pull(&item.name),
             )
         })
         .collect();
@@ -351,6 +357,7 @@ fn peer_view(
     health: &Health,
     trust_push: &crate::peers::TrustPushStatus,
     trust_anchor_pull: &crate::peers::TrustAnchorPullStatus,
+    secret_schema_pull: &crate::peers::SecretSchemaPullStatus,
 ) -> Value {
     let (state, last_seen_at, latency_ms, last_error) = match health {
         // 不是“还没探过”，而是**永远探不到**：没有地址就没法探、也没法推。
@@ -407,6 +414,16 @@ fn peer_view(
             "last_success_at": trust_anchor_pull.last_success_at,
             "last_error": trust_anchor_pull.last_error,
             "last_trigger": trust_anchor_pull.last_trigger,
+        },
+        "secret_schema": {
+            "supported": secret_schema_pull.supported,
+            "remote_revision": secret_schema_pull.remote_revision,
+            "last_applied_revision": secret_schema_pull.last_applied_revision,
+            "collections": secret_schema_pull.collections,
+            "last_attempt_at": secret_schema_pull.last_attempt_at,
+            "last_success_at": secret_schema_pull.last_success_at,
+            "last_error": secret_schema_pull.last_error,
+            "last_trigger": secret_schema_pull.last_trigger,
         },
     })
 }
@@ -476,6 +493,7 @@ async fn create_peer(
                     &state.peers.health(&created.name),
                     &state.peers.trust_push(&created.name),
                     &state.peers.trust_anchor_pull(&created.name),
+                    &state.peers.secret_schema_pull(&created.name),
                 )),
             )
                 .into_response()
@@ -586,6 +604,7 @@ async fn set_peer_endpoint(
                 &state.peers.health(&updated.name),
                 &state.peers.trust_push(&updated.name),
                 &state.peers.trust_anchor_pull(&updated.name),
+                &state.peers.secret_schema_pull(&updated.name),
             ))
             .into_response()
         }
@@ -3181,6 +3200,9 @@ fn is_subject_char(character: char) -> bool {
 #[serde(deny_unknown_fields)]
 struct UpsertSecretCollectionRequest {
     subscribers: Vec<String>,
+    /// 可选展示名（来自定义表或人工填写）；纯展示用途。
+    #[serde(default)]
+    display_name: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -3213,6 +3235,93 @@ fn secret_item_view(item: &crate::secrets::SecretItem) -> Value {
     })
 }
 
+#[derive(Debug, Clone)]
+struct DeclaredCollection {
+    key: String,
+    display_name: Option<String>,
+    items: Vec<String>,
+    declared_by: Vec<String>,
+    conflict: Option<String>,
+}
+
+/// 合并各声明方（订阅者）的定义表；同一个集合 key 被多方声明且内容不一致时标记冲突。
+fn merged_declarations(
+    secrets: &crate::secrets::SecretStore,
+) -> Result<Vec<DeclaredCollection>, crate::secrets::SecretError> {
+    let schemas = secrets.list_schemas()?;
+    let mut merged: BTreeMap<String, DeclaredCollection> = BTreeMap::new();
+    for schema in schemas {
+        for collection in schema.collections {
+            match merged.get_mut(&collection.key) {
+                None => {
+                    merged.insert(
+                        collection.key.clone(),
+                        DeclaredCollection {
+                            key: collection.key,
+                            display_name: collection.display_name,
+                            items: collection.items,
+                            declared_by: vec![schema.peer.clone()],
+                            conflict: None,
+                        },
+                    );
+                }
+                Some(existing) => {
+                    if !existing.declared_by.iter().any(|peer| peer == &schema.peer) {
+                        existing.declared_by.push(schema.peer.clone());
+                    }
+                    let same_items = existing.items.len() == collection.items.len()
+                        && existing
+                            .items
+                            .iter()
+                            .all(|item| collection.items.iter().any(|other| other == item));
+                    let same_display = existing.display_name == collection.display_name;
+                    if (!same_items || !same_display) && existing.conflict.is_none() {
+                        existing.conflict = Some(format!(
+                            "declarations from {} disagree on collection {:?}",
+                            existing.declared_by.join(", "),
+                            collection.key
+                        ));
+                    }
+                    if existing.display_name.is_none() {
+                        existing.display_name = collection.display_name;
+                    }
+                }
+            }
+        }
+    }
+    Ok(merged.into_values().collect())
+}
+
+fn schema_pending_views(
+    secrets: &crate::secrets::SecretStore,
+    declaration: &DeclaredCollection,
+    active_keys: &BTreeSet<String>,
+) -> Result<Vec<Value>, crate::secrets::SecretError> {
+    let mut pending = Vec::new();
+    for key in &declaration.items {
+        if active_keys.contains(key) {
+            continue;
+        }
+        let deleted = secrets.tombstone_revision(&declaration.key, key)?.is_some();
+        pending.push(json!({
+            "key": key,
+            "deleted": deleted,
+        }));
+    }
+    Ok(pending)
+}
+
+fn collection_view(collection: &crate::secrets::SecretCollection, items: usize) -> Value {
+    json!({
+        "name": collection.name,
+        "display_name": collection.display_name,
+        "subscribers": collection.subscribers,
+        "created_at": collection.created_at,
+        "updated_at": collection.updated_at,
+        "items": items,
+    })
+}
+
 async fn list_secret_collections(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -3231,13 +3340,7 @@ async fn list_secret_collections(
                         .list_items(&collection.name)
                         .map(|items| items.len())
                         .unwrap_or(0);
-                    json!({
-                        "name": collection.name,
-                        "subscribers": collection.subscribers,
-                        "created_at": collection.created_at,
-                        "updated_at": collection.updated_at,
-                        "items": items,
-                    })
+                    collection_view(&collection, items)
                 })
                 .collect();
             Json(json!({ "collections": views })).into_response()
@@ -3257,19 +3360,23 @@ async fn put_secret_collection(
         Ok(operator) => operator,
         Err(denied) => return denied.into_response(),
     };
-    match state
-        .secrets
-        .upsert_collection(&name, &body.subscribers, now_secs())
-    {
+    match state.secrets.upsert_collection_named(
+        &name,
+        body.display_name.as_deref(),
+        &body.subscribers,
+        now_secs(),
+    ) {
         Ok(collection) => {
             log::info!(
-                "secret collection saved: name={} subscribers={:?} by={}",
+                "secret collection saved: name={} display_name={:?} subscribers={:?} by={}",
                 collection.name,
+                collection.display_name,
                 collection.subscribers,
                 operator
             );
             Json(json!({
                 "name": collection.name,
+                "display_name": collection.display_name,
                 "subscribers": collection.subscribers,
                 "created_at": collection.created_at,
                 "updated_at": collection.updated_at,
@@ -3308,12 +3415,186 @@ async fn list_secret_items(
     if let Err(denied) = authorize(&state.config, peer, &headers) {
         return denied.into_response();
     }
+    let declarations = match merged_declarations(&state.secrets) {
+        Ok(declarations) => declarations,
+        Err(error) => return secret_error(error),
+    };
     match state.secrets.list_items(&name) {
         Ok(items) => {
             let views: Vec<Value> = items.iter().map(secret_item_view).collect();
-            Json(json!({ "collection": name, "items": views })).into_response()
+            let active_keys: BTreeSet<String> = items.iter().map(|item| item.key.clone()).collect();
+            let declaration = declarations.iter().find(|item| item.key == name);
+            let mut pending = Vec::new();
+            let mut undeclared = Vec::new();
+            if let Some(declaration) = declaration {
+                pending = match schema_pending_views(&state.secrets, declaration, &active_keys) {
+                    Ok(pending) => pending,
+                    Err(error) => return secret_error(error),
+                };
+                undeclared = items
+                    .iter()
+                    .filter(|item| !declaration.items.iter().any(|key| key == &item.key))
+                    .map(|item| item.key.clone())
+                    .collect();
+            }
+            let collection = match state.secrets.get_collection(&name) {
+                Ok(collection) => collection,
+                Err(error) => return secret_error(error),
+            };
+            let display_name = collection
+                .as_ref()
+                .and_then(|item| item.display_name.clone())
+                .or_else(|| declaration.and_then(|item| item.display_name.clone()));
+            Json(json!({
+                "collection": name,
+                "display_name": display_name,
+                "declared": declaration.is_some(),
+                "declared_by": declaration.map(|item| item.declared_by.clone()).unwrap_or_default(),
+                "conflict": declaration.and_then(|item| item.conflict.clone()),
+                "items": views,
+                "pending": pending,
+                "undeclared": undeclared,
+            }))
+            .into_response()
         }
         Err(error) => secret_error(error),
+    }
+}
+
+/// `GET /api/v1/secret-schemas`：已拉到的定义表快照 + 对账视图（待创建集合 / 待填值条目）。
+async fn list_secret_schemas(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(denied) = authorize(&state.config, peer, &headers) {
+        return denied.into_response();
+    }
+    let schemas = match state.secrets.list_schemas() {
+        Ok(schemas) => schemas,
+        Err(error) => return secret_error(error),
+    };
+    let declarations = match merged_declarations(&state.secrets) {
+        Ok(declarations) => declarations,
+        Err(error) => return secret_error(error),
+    };
+    let sources: Vec<Value> = schemas
+        .iter()
+        .map(|snapshot| {
+            let status = state.peers.secret_schema_pull(&snapshot.peer);
+            json!({
+                "peer": snapshot.peer,
+                "revision": snapshot.revision,
+                // 内容没变时 apply_schema 不重写快照（fetched_at 保留首次拉取），
+                // 页面上的“同步于”应以最近一次成功拉取为准。
+                "fetched_at": status.last_success_at.unwrap_or(snapshot.fetched_at),
+                "generated_at": snapshot.generated_at,
+                "collections": snapshot.collections.len(),
+                "supported": status.supported,
+                "last_attempt_at": status.last_attempt_at,
+                "last_success_at": status.last_success_at,
+                "last_error": status.last_error,
+                "last_trigger": status.last_trigger,
+            })
+        })
+        .collect();
+    let mut collections = Vec::with_capacity(declarations.len());
+    for declaration in &declarations {
+        let existing = match state.secrets.get_collection(&declaration.key) {
+            Ok(existing) => existing,
+            Err(error) => return secret_error(error),
+        };
+        let items = match state.secrets.list_items(&declaration.key) {
+            Ok(items) => items,
+            Err(crate::secrets::SecretError::CollectionNotFound(_)) => Vec::new(),
+            Err(error) => return secret_error(error),
+        };
+        let active_keys: BTreeSet<String> = items.iter().map(|item| item.key.clone()).collect();
+        let pending = match schema_pending_views(&state.secrets, declaration, &active_keys) {
+            Ok(pending) => pending,
+            Err(error) => return secret_error(error),
+        };
+        let missing_subscribers = existing
+            .as_ref()
+            .map(|collection| {
+                declaration
+                    .declared_by
+                    .iter()
+                    .filter(|peer| !collection.subscribers.iter().any(|item| item == *peer))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        collections.push(json!({
+            "key": declaration.key,
+            "display_name": declaration.display_name,
+            "items": declaration.items,
+            "declared_by": declaration.declared_by,
+            "conflict": declaration.conflict,
+            "exists": existing.is_some(),
+            "subscribers": existing.as_ref().map(|item| item.subscribers.clone()).unwrap_or_default(),
+            "missing_subscribers": missing_subscribers,
+            "active_items": items.len(),
+            "pending_items": pending,
+        }));
+    }
+    Json(json!({ "sources": sources, "collections": collections })).into_response()
+}
+
+/// `POST /api/v1/peers/{name}/secret-schema/pull`：手动拉取一次定义表。
+async fn pull_peer_secret_schema(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    AxumPath(name): AxumPath<String>,
+) -> Response {
+    if let Err(denied) = authorize(&state.config, peer, &headers) {
+        return denied.into_response();
+    }
+    if !state.peers.contains(&name) {
+        return err(
+            StatusCode::NOT_FOUND,
+            "unknown_peer",
+            format!("no auth system named {name:?}"),
+        );
+    }
+    let Some(pusher) = state.push.as_ref() else {
+        return err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "push_not_configured",
+            "pulling a secret schema needs the mTLS client ([push]) configured",
+        );
+    };
+    match crate::schema_pull::pull_peer(
+        pusher,
+        &state.peers,
+        &state.secrets,
+        &name,
+        &state.config.secret_schema.allowed_peers,
+        "manual",
+    )
+    .await
+    {
+        Ok(outcome) => Json(crate::schema_pull::outcome_json(&name, &outcome)).into_response(),
+        Err(crate::schema_pull::PullError::NoEndpoint) => err(
+            StatusCode::CONFLICT,
+            "peer_has_no_endpoint",
+            format!("auth system {name:?} has no registered endpoint to pull from"),
+        ),
+        Err(crate::schema_pull::PullError::Forbidden(detail)) => err(
+            StatusCode::FORBIDDEN,
+            "secret_schema_source_not_allowed",
+            detail,
+        ),
+        Err(crate::schema_pull::PullError::Unsupported(detail)) => err(
+            StatusCode::CONFLICT,
+            "secret_schema_pull_unsupported",
+            detail,
+        ),
+        Err(
+            crate::schema_pull::PullError::InvalidResponse(detail)
+            | crate::schema_pull::PullError::Failed(detail),
+        ) => err(StatusCode::BAD_GATEWAY, "secret_schema_pull_failed", detail),
     }
 }
 
@@ -3856,6 +4137,10 @@ mod tests {
                     include_issuer_keys_in_bundle: false,
                     pull_interval_seconds: 300,
                     signing_key: None,
+                },
+                secret_schema: crate::config::SecretSchemaConfig {
+                    pull_interval_seconds: 300,
+                    allowed_peers: vec!["wist-center".to_string()],
                 },
             };
             let store = Store::open(config.storage.path.clone()).expect("open store");
@@ -8222,6 +8507,216 @@ mod tests {
         assert_eq!(candidate["enabled"], false);
         assert_eq!(candidate["source"], "peer");
         assert_eq!(candidate["hosts"], json!(["center.internal"]));
+    }
+
+    #[tokio::test]
+    async fn secret_schema_view_guides_creation_and_items_page_lists_pending() {
+        let harness = Harness::new();
+        harness
+            .state
+            .secrets
+            .register_key("wist-center", &"ab".repeat(32), 1)
+            .expect("register key");
+        harness
+            .state
+            .secrets
+            .apply_schema(crate::secrets::SecretSchemaSnapshot {
+                peer: "wist-center".to_string(),
+                revision: "rev-1".to_string(),
+                fetched_at: 100,
+                version: crate::secrets::SECRET_SCHEMA_VERSION,
+                generated_at: 90,
+                collections: vec![crate::secrets::SecretSchemaCollection {
+                    key: "gateway-maintenance".to_string(),
+                    display_name: Some("网关维护码".to_string()),
+                    items: vec!["gw-001".to_string(), "gw-002".to_string()],
+                }],
+            })
+            .expect("apply schema");
+
+        let (status, view) = harness
+            .call(
+                "GET",
+                "/api/v1/secret-schemas",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{view}");
+        let collection = &view["collections"][0];
+        assert_eq!(collection["key"], "gateway-maintenance");
+        assert_eq!(collection["exists"], false);
+        assert_eq!(collection["missing_subscribers"], json!([]));
+        assert_eq!(collection["pending_items"].as_array().unwrap().len(), 2);
+
+        let (status, created) = harness
+            .call(
+                "PUT",
+                "/api/v1/secret-collections/gateway-maintenance",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                Some(json!({
+                    "subscribers": ["wist-center"],
+                    "display_name": "网关维护码"
+                })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{created}");
+        assert_eq!(created["display_name"], "网关维护码");
+
+        let (status, page) = harness
+            .call(
+                "GET",
+                "/api/v1/secret-collections/gateway-maintenance/items",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert_eq!(page["display_name"], "网关维护码");
+        assert_eq!(page["items"], json!([]));
+        assert_eq!(page["pending"].as_array().unwrap().len(), 2);
+        assert_eq!(page["pending"][0]["key"], "gw-001");
+
+        let (status, saved) = harness
+            .call(
+                "PUT",
+                "/api/v1/secret-collections/gateway-maintenance/items/gw-001",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                Some(json!({"value": "wmg_secret"})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{saved}");
+        assert_eq!(saved["item"]["key"], "gw-001");
+
+        let (status, page) = harness
+            .call(
+                "GET",
+                "/api/v1/secret-collections/gateway-maintenance/items",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert_eq!(page["items"].as_array().unwrap().len(), 1);
+        assert_eq!(page["pending"].as_array().unwrap().len(), 1);
+        assert_eq!(page["pending"][0]["key"], "gw-002");
+        assert_eq!(page["undeclared"], json!([]));
+
+        // 手工录入未在定义表中的条目仍可保存，但会被标为 undeclared，不会被自动删除。
+        let (status, saved) = harness
+            .call(
+                "PUT",
+                "/api/v1/secret-collections/gateway-maintenance/items/extra-key",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                Some(json!({"value": "wmg_extra"})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{saved}");
+        let (status, page) = harness
+            .call(
+                "GET",
+                "/api/v1/secret-collections/gateway-maintenance/items",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert_eq!(page["items"].as_array().unwrap().len(), 2);
+        assert_eq!(page["undeclared"], json!(["extra-key"]));
+    }
+
+    #[tokio::test]
+    async fn secret_schema_view_reports_conflict_missing_subscribers_and_live_sync_time() {
+        let harness = Harness::new();
+        for (peer, revision, second_item) in [
+            ("wist-center", "rev-1", "gw-002"),
+            ("wist-hub", "rev-2", "gw-003"),
+        ] {
+            harness
+                .state
+                .secrets
+                .apply_schema(crate::secrets::SecretSchemaSnapshot {
+                    peer: peer.to_string(),
+                    revision: revision.to_string(),
+                    fetched_at: 100,
+                    version: crate::secrets::SECRET_SCHEMA_VERSION,
+                    generated_at: 90,
+                    collections: vec![crate::secrets::SecretSchemaCollection {
+                        key: "gateway-maintenance".to_string(),
+                        display_name: Some("网关维护码".to_string()),
+                        items: vec!["gw-001".to_string(), second_item.to_string()],
+                    }],
+                })
+                .expect("apply schema");
+        }
+        // 页面上的同步时间应是最近一次成功拉取（status），而不是首次写入快照的时间。
+        harness
+            .state
+            .peers
+            .update_secret_schema_pull("wist-center", |status| {
+                status.last_success_at = Some(777);
+            });
+        let (status, view) = harness
+            .call(
+                "GET",
+                "/api/v1/secret-schemas",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{view}");
+        let center_source = view["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|source| source["peer"] == "wist-center")
+            .expect("wist-center source");
+        assert_eq!(center_source["fetched_at"], 777);
+
+        let collection = &view["collections"][0];
+        assert_eq!(
+            collection["declared_by"],
+            json!(["wist-center", "wist-hub"])
+        );
+        assert_eq!(collection["exists"], false);
+        assert!(
+            collection["conflict"]
+                .as_str()
+                .is_some_and(|text| text.contains("disagree")),
+            "conflicting declarations must be surfaced: {collection}"
+        );
+
+        // 集合存在但订阅者没包含声明者：视图必须把缺失的订阅者列出来（订阅者不可变）。
+        harness
+            .state
+            .secrets
+            .upsert_collection("gateway-maintenance", &["other-peer".to_string()], 1)
+            .expect("create collection");
+        let (status, view) = harness
+            .call(
+                "GET",
+                "/api/v1/secret-schemas",
+                Some(PAGE_PASSWORD),
+                "127.0.0.1",
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{view}");
+        let collection = &view["collections"][0];
+        assert_eq!(collection["exists"], true);
+        assert_eq!(collection["subscribers"], json!(["other-peer"]));
+        assert_eq!(
+            collection["missing_subscribers"],
+            json!(["wist-center", "wist-hub"])
+        );
     }
 
     /// 临时目录：不引第三方 crate。

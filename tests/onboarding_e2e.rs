@@ -106,6 +106,10 @@ async fn start_with(tag: &str, with_endpoint: bool) -> Harness {
             pull_interval_seconds: 300,
             signing_key: None,
         },
+        secret_schema: wist_cred::config::SecretSchemaConfig {
+            pull_interval_seconds: 300,
+            allowed_peers: vec!["wist-center".to_string()],
+        },
     };
 
     let peers = Arc::new(PeerRegistry::open(config.onboarding.store_path.clone()).expect("peers"));

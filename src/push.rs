@@ -114,6 +114,8 @@ impl fmt::Display for PushError {
             } => {
                 if *action == "pull-trust-anchors" {
                     write!(f, "pull trust anchors from {peer} rejected: HTTP {status}")?;
+                } else if *action == "pull-secret-schema" {
+                    write!(f, "pull secret schema from {peer} rejected: HTTP {status}")?;
                 } else {
                     write!(f, "push {action} to {peer} rejected: HTTP {status}")?;
                 }
@@ -438,6 +440,28 @@ impl Pusher {
     /// 走同一套 mTLS：cred 出示 CA-I 客户端证书，对端服务器证书由 CA-S 校。
     pub async fn pull_trust_anchors(&self, peer: &str, url: &str) -> Result<Value, PushError> {
         let action = "pull-trust-anchors";
+        let response = self
+            .client
+            .get(url)
+            .header("accept", "application/json")
+            .timeout(self.timeout)
+            .send()
+            .await
+            .map_err(|error| unreachable(action, peer, url, &error))?;
+        let status = response.status();
+        let text = response.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(rejected(action, peer, url, status, &text));
+        }
+        serde_json::from_str::<Value>(&text).map_err(|error| PushError::Internal {
+            action,
+            detail: format!("invalid JSON from {url}: {error}"),
+        })
+    }
+
+    /// 从认证系统拉取它维护的安全资源集合定义表（GET）。
+    pub async fn pull_secret_schema(&self, peer: &str, url: &str) -> Result<Value, PushError> {
+        let action = "pull-secret-schema";
         let response = self
             .client
             .get(url)

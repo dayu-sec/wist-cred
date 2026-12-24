@@ -16,7 +16,7 @@
 //! - 新增订阅者：旧信封里没有它，需要**重新发布**一个条目（`put_item` 出新 `revision`）；
 //! - 移除订阅者：它已经拿到的旧密文仍可解，**必须同时轮换真实凭据**（例如网关重新签发）。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -30,6 +30,12 @@ use wist_auth::envelope::{self, Envelope, RecipientKey, X25519_KEY_LEN};
 const MAX_SECRET_BYTES: usize = 64 * 1024;
 /// 刚发布时给同步推送留的窗口；后台 worker 不会在这个窗口内抢先重试。
 const DELIVERY_INITIAL_DELAY_SECONDS: i64 = 15;
+
+/// 定义表契约版本（与 `wist-cred-peer` 同一值）。
+pub const SECRET_SCHEMA_VERSION: u32 = 1;
+const MAX_SCHEMA_COLLECTIONS: usize = 64;
+const MAX_SCHEMA_ITEMS_PER_COLLECTION: usize = 2048;
+const MAX_SCHEMA_DISPLAY_NAME_CHARS: usize = 128;
 
 /// 退避秒数：首次失败后 5s、15s、30s、60s、120s，之后封顶 300s。
 pub fn delivery_backoff_seconds(attempts: u32) -> i64 {
@@ -123,10 +129,49 @@ pub struct SubscriberKey {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SecretCollection {
+    /// 稳定机器标识（也是 URL path 段）；订阅者固化，不因展示名变化而改变。
     pub name: String,
+    /// 展示名（来自定义表或人工填写）；纯展示用途，不参与寻址。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
     pub subscribers: Vec<String>,
     pub created_at: i64,
     pub updated_at: i64,
+}
+
+/// 定义表里的一个集合（只存期望的键，不含任何值）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SecretSchemaCollection {
+    pub key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub items: Vec<String>,
+}
+
+/// 某个订阅者（声明方）最新一次同步到的定义表快照。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SecretSchemaSnapshot {
+    /// 声明方（拉取来源 peer）。`items` 的归属由这个值确定，不信任 schema 自报。
+    pub peer: String,
+    pub revision: String,
+    pub fetched_at: i64,
+    #[serde(default = "default_schema_version")]
+    pub version: u32,
+    #[serde(default)]
+    pub generated_at: i64,
+    #[serde(default)]
+    pub collections: Vec<SecretSchemaCollection>,
+}
+
+fn default_schema_version() -> u32 {
+    SECRET_SCHEMA_VERSION
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SchemaApplyOutcome {
+    pub changed: bool,
+    pub collections: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -212,6 +257,8 @@ struct FileData {
     tombstones: Vec<SecretTombstone>,
     #[serde(default)]
     outbox: Vec<OutboxTask>,
+    #[serde(default)]
+    schemas: Vec<SecretSchemaSnapshot>,
 }
 
 pub struct SecretStore {
@@ -340,8 +387,20 @@ impl SecretStore {
         subscribers: &[String],
         now: i64,
     ) -> Result<SecretCollection, SecretError> {
+        self.upsert_collection_named(name, None, subscribers, now)
+    }
+
+    /// 同 [`Self::upsert_collection`]，但可附带展示名（创建集合或补全展示名时用）。
+    pub fn upsert_collection_named(
+        &self,
+        name: &str,
+        display_name: Option<&str>,
+        subscribers: &[String],
+        now: i64,
+    ) -> Result<SecretCollection, SecretError> {
         envelope::validate_secret_name(name)
             .map_err(|err| SecretError::BadRequest(format!("collection {err}")))?;
+        let display_name = normalize_display_name(display_name)?;
         let mut normalized = Vec::new();
         for subscriber in subscribers {
             let trimmed = subscriber.trim();
@@ -358,19 +417,31 @@ impl SecretStore {
         }
         let _guard = self.lock.lock().unwrap_or_else(|err| err.into_inner());
         let mut data = self.read().map_err(SecretError::Store)?;
-        if let Some(existing) = data
+        if let Some(index) = data
             .collections
             .iter()
-            .find(|collection| collection.name == name)
+            .position(|collection| collection.name == name)
         {
-            if existing.subscribers != normalized {
+            if data.collections[index].subscribers != normalized {
                 return Err(SecretError::SubscribersLocked(name.to_string()));
             }
+            // 展示名是纯展示字段，允许从定义表补全/更新；订阅者列表仍不可变。
+            if let Some(display) = display_name
+                && data.collections[index].display_name.as_deref() != Some(display.as_str())
+            {
+                data.collections[index].display_name = Some(display);
+                data.collections[index].updated_at = now;
+                let updated = data.collections[index].clone();
+                data.revision += 1;
+                self.write(&data).map_err(SecretError::Store)?;
+                return Ok(updated);
+            }
             // 同一份订阅者列表重复保存：幂等返回，不刷 revision。
-            return Ok(existing.clone());
+            return Ok(data.collections[index].clone());
         }
         let created = SecretCollection {
             name: name.to_string(),
+            display_name,
             subscribers: normalized,
             created_at: now,
             updated_at: now,
@@ -379,6 +450,159 @@ impl SecretStore {
         data.revision += 1;
         self.write(&data).map_err(SecretError::Store)?;
         Ok(created)
+    }
+
+    /// 保存某个声明方最新拉到的定义表快照。
+    ///
+    /// - 只更新“期望状态”，不会自动创建集合、不会写空条目、不会删已有密钥；
+    /// - 集合已存在时顺带同步展示名（纯展示，不影响订阅者/寻址）；
+    /// - 同一份快照重复拉取幂等，不刷 revision。
+    pub fn apply_schema(
+        &self,
+        snapshot: SecretSchemaSnapshot,
+    ) -> Result<SchemaApplyOutcome, SecretError> {
+        if snapshot.peer.trim().is_empty() {
+            return Err(SecretError::BadRequest(
+                "secret schema source peer must not be empty".to_string(),
+            ));
+        }
+        if snapshot.revision.trim().is_empty() || snapshot.revision.len() > 256 {
+            return Err(SecretError::BadRequest(
+                "secret schema revision must be 1..=256 characters".to_string(),
+            ));
+        }
+        if snapshot.version != SECRET_SCHEMA_VERSION {
+            return Err(SecretError::BadRequest(format!(
+                "unsupported secret schema version {} (expected {SECRET_SCHEMA_VERSION})",
+                snapshot.version
+            )));
+        }
+        if snapshot.collections.len() > MAX_SCHEMA_COLLECTIONS {
+            return Err(SecretError::BadRequest(format!(
+                "secret schema declares {} collections (limit {MAX_SCHEMA_COLLECTIONS})",
+                snapshot.collections.len()
+            )));
+        }
+        let mut seen_collections = BTreeSet::new();
+        let mut collections = Vec::with_capacity(snapshot.collections.len());
+        for collection in snapshot.collections {
+            envelope::validate_secret_name(&collection.key)
+                .map_err(|err| SecretError::BadRequest(format!("collection {err}")))?;
+            if !seen_collections.insert(collection.key.clone()) {
+                return Err(SecretError::BadRequest(format!(
+                    "duplicate collection key {:?} in secret schema",
+                    collection.key
+                )));
+            }
+            if collection.items.len() > MAX_SCHEMA_ITEMS_PER_COLLECTION {
+                return Err(SecretError::BadRequest(format!(
+                    "collection {:?} declares {} items (limit {MAX_SCHEMA_ITEMS_PER_COLLECTION})",
+                    collection.key,
+                    collection.items.len()
+                )));
+            }
+            let display_name = normalize_display_name(collection.display_name.as_deref())?;
+            let mut seen_items = BTreeSet::new();
+            let mut items = Vec::with_capacity(collection.items.len());
+            for item in collection.items {
+                envelope::validate_secret_name(&item).map_err(|err| {
+                    SecretError::BadRequest(format!("collection {:?}: item {err}", collection.key))
+                })?;
+                if seen_items.insert(item.clone()) {
+                    items.push(item);
+                }
+            }
+            collections.push(SecretSchemaCollection {
+                key: collection.key,
+                display_name,
+                items,
+            });
+        }
+        let fetched_at = snapshot.fetched_at;
+        let peer = snapshot.peer.trim().to_string();
+        let snapshot = SecretSchemaSnapshot {
+            peer: peer.clone(),
+            revision: snapshot.revision,
+            fetched_at,
+            version: snapshot.version,
+            generated_at: snapshot.generated_at,
+            collections,
+        };
+        let counted = snapshot.collections.len();
+        let _guard = self.lock.lock().unwrap_or_else(|err| err.into_inner());
+        let mut data = self.read().map_err(SecretError::Store)?;
+        let mut changed = false;
+        if let Some(index) = data.schemas.iter().position(|item| item.peer == peer) {
+            if data.schemas[index].revision != snapshot.revision
+                || data.schemas[index].collections != snapshot.collections
+            {
+                data.schemas[index] = snapshot.clone();
+                changed = true;
+            }
+        } else {
+            data.schemas.push(snapshot.clone());
+            changed = true;
+        }
+        data.schemas
+            .sort_by(|left, right| left.peer.cmp(&right.peer));
+        // 同步已有集合的展示名（只改展示字段，不动订阅者/条目/投放状态）。
+        // 即使快照未变也检查：集合可能刚被重建，需要把展示名补回来。
+        for declaration in &snapshot.collections {
+            if let Some(collection) = data
+                .collections
+                .iter_mut()
+                .find(|collection| collection.name == declaration.key)
+                && declaration.display_name.is_some()
+                && collection.display_name != declaration.display_name
+            {
+                collection.display_name = declaration.display_name.clone();
+                collection.updated_at = fetched_at;
+                changed = true;
+            }
+        }
+        if changed {
+            data.revision += 1;
+            self.write(&data).map_err(SecretError::Store)?;
+        }
+        Ok(SchemaApplyOutcome {
+            changed,
+            collections: counted,
+        })
+    }
+
+    pub fn list_schemas(&self) -> Result<Vec<SecretSchemaSnapshot>, SecretError> {
+        let _guard = self.lock.lock().unwrap_or_else(|err| err.into_inner());
+        let mut schemas = self.read().map_err(SecretError::Store)?.schemas;
+        schemas.sort_by(|left, right| left.peer.cmp(&right.peer));
+        Ok(schemas)
+    }
+
+    /// 所有已填值条目的 `(collection, key)`（待填值统计 / 对账用）。
+    pub fn item_refs(&self) -> Result<Vec<(String, String)>, SecretError> {
+        let _guard = self.lock.lock().unwrap_or_else(|err| err.into_inner());
+        Ok(self
+            .read()
+            .map_err(SecretError::Store)?
+            .items
+            .iter()
+            .map(|item| (item.collection.clone(), item.key.clone()))
+            .collect())
+    }
+
+    /// 某条目的删除墓碑 revision（没有墓碑时 `None`）。用于区分“从未填值”与“填过但已删除”。
+    pub fn tombstone_revision(
+        &self,
+        collection: &str,
+        key: &str,
+    ) -> Result<Option<u64>, SecretError> {
+        let _guard = self.lock.lock().unwrap_or_else(|err| err.into_inner());
+        Ok(self
+            .read()
+            .map_err(SecretError::Store)?
+            .tombstones
+            .iter()
+            .find(|tombstone| tombstone.collection == collection && tombstone.key == key)
+            .map(|tombstone| tombstone.revision))
     }
 
     pub fn list_collections(&self) -> Result<Vec<SecretCollection>, SecretError> {
@@ -751,6 +975,22 @@ impl SecretStore {
         fs::rename(&tmp, &self.path)
             .map_err(|err| format!("rename {} -> {}: {err}", tmp.display(), self.path.display()))
     }
+}
+
+fn normalize_display_name(value: Option<&str>) -> Result<Option<String>, SecretError> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.chars().count() > MAX_SCHEMA_DISPLAY_NAME_CHARS {
+        return Err(SecretError::BadRequest(format!(
+            "display_name exceeds {MAX_SCHEMA_DISPLAY_NAME_CHARS} characters"
+        )));
+    }
+    Ok(Some(trimmed.to_string()))
 }
 
 fn active_key<'a>(keys: &'a [SubscriberKey], peer: &str) -> Option<&'a SubscriberKey> {
@@ -1129,5 +1369,197 @@ mod tests {
         store.put_item("gateways", "X4", b"v1", "alice", 2).unwrap();
         let err = store.delete_collection("gateways").unwrap_err();
         assert_eq!(err.code(), "secret_collection_not_empty");
+    }
+
+    fn schema_snapshot(peer: &str, revision: &str, items: &[&str]) -> SecretSchemaSnapshot {
+        SecretSchemaSnapshot {
+            peer: peer.to_string(),
+            revision: revision.to_string(),
+            fetched_at: 100,
+            version: SECRET_SCHEMA_VERSION,
+            generated_at: 90,
+            collections: vec![SecretSchemaCollection {
+                key: "gateway-maintenance".to_string(),
+                display_name: Some("网关维护码".to_string()),
+                items: items.iter().map(|item| item.to_string()).collect(),
+            }],
+        }
+    }
+
+    #[test]
+    fn schema_snapshot_does_not_create_collections_items_or_outbox() {
+        let (_dir, store) = store();
+        subscriber(&store, "wist-center");
+        let outcome = store
+            .apply_schema(schema_snapshot(
+                "wist-center",
+                "rev-1",
+                &["gw-001", "gw-002"],
+            ))
+            .unwrap();
+        assert!(outcome.changed);
+        assert_eq!(outcome.collections, 1);
+
+        // 定义表只是期望状态：不自动建集合、不写空条目、不进 outbox。
+        assert!(store.list_collections().unwrap().is_empty());
+        assert_eq!(
+            store.list_items("gateway-maintenance").unwrap_err().code(),
+            "secret_collection_not_found"
+        );
+        assert!(store.outbox().unwrap().is_empty());
+        let schemas = store.list_schemas().unwrap();
+        assert_eq!(schemas.len(), 1);
+        assert_eq!(schemas[0].peer, "wist-center");
+        assert_eq!(schemas[0].collections[0].items, vec!["gw-001", "gw-002"]);
+
+        // 同一份快照重复拉取：幂等，不变。
+        let again = store
+            .apply_schema(schema_snapshot(
+                "wist-center",
+                "rev-1",
+                &["gw-001", "gw-002"],
+            ))
+            .unwrap();
+        assert!(!again.changed);
+    }
+
+    #[test]
+    fn applying_schema_updates_existing_collection_display_name_only() {
+        let (_dir, store) = store();
+        subscriber(&store, "wist-center");
+        store
+            .upsert_collection_named(
+                "gateway-maintenance",
+                Some("旧名字"),
+                &["wist-center".into()],
+                1,
+            )
+            .unwrap();
+        let outcome = store
+            .apply_schema(schema_snapshot("wist-center", "rev-1", &["gw-001"]))
+            .unwrap();
+        assert!(outcome.changed);
+        let collection = store
+            .get_collection("gateway-maintenance")
+            .unwrap()
+            .unwrap();
+        assert_eq!(collection.display_name.as_deref(), Some("网关维护码"));
+        assert_eq!(collection.subscribers, vec!["wist-center".to_string()]);
+    }
+
+    #[test]
+    fn invalid_schema_is_rejected_without_mutating_store() {
+        let (_dir, store) = store();
+        let mut bad = schema_snapshot("wist-center", "rev-1", &["bad key"]);
+        let err = store.apply_schema(bad.clone()).unwrap_err();
+        assert_eq!(err.code(), "secret_bad_request");
+        assert!(store.list_schemas().unwrap().is_empty());
+
+        bad = schema_snapshot("wist-center", "rev-1", &["gw-001"]);
+        bad.version = 99;
+        assert!(store.apply_schema(bad).is_err());
+        assert!(store.list_schemas().unwrap().is_empty());
+    }
+
+    #[test]
+    fn schema_dedupes_items_and_keeps_existing_items_and_subscribers() {
+        let (_dir, store) = store();
+        subscriber(&store, "wist-center");
+        store
+            .upsert_collection("gateway-maintenance", &["wist-center".into()], 1)
+            .unwrap();
+        let first = store
+            .put_item("gateway-maintenance", "gw-001", b"v1", "alice", 2)
+            .unwrap();
+        let mut snapshot = schema_snapshot("wist-center", "rev-1", &["gw-001"]);
+        snapshot.collections[0].items = vec![
+            "gw-001".to_string(),
+            "gw-002".to_string(),
+            "gw-002".to_string(),
+        ];
+        snapshot.collections[0].display_name = Some("  新展示名  ".to_string());
+        let outcome = store.apply_schema(snapshot).unwrap();
+        assert!(outcome.changed);
+
+        let schemas = store.list_schemas().unwrap();
+        assert_eq!(
+            schemas[0].collections[0].items,
+            vec!["gw-001", "gw-002"],
+            "entries in schema are deduped"
+        );
+        assert_eq!(
+            schemas[0].collections[0].display_name.as_deref(),
+            Some("新展示名")
+        );
+        let collection = store
+            .get_collection("gateway-maintenance")
+            .unwrap()
+            .unwrap();
+        assert_eq!(collection.subscribers, vec!["wist-center".to_string()]);
+        assert_eq!(collection.display_name.as_deref(), Some("新展示名"));
+        let item = store
+            .get_item("gateway-maintenance", "gw-001")
+            .unwrap()
+            .unwrap();
+        assert_eq!(item.revision, first.revision);
+        assert_eq!(item.updated_by, "alice");
+    }
+
+    #[test]
+    fn schema_rejects_duplicate_collections_and_invalid_metadata() {
+        let (_dir, store) = store();
+        let mut snapshot = schema_snapshot("wist-center", "rev-1", &[]);
+        snapshot.collections.push(snapshot.collections[0].clone());
+        let error = store.apply_schema(snapshot).unwrap_err();
+        assert!(error.to_string().contains("duplicate collection"));
+
+        let mut snapshot = schema_snapshot("wist-center", "rev-1", &[]);
+        snapshot.collections[0].display_name = Some("x".repeat(129));
+        let error = store.apply_schema(snapshot).unwrap_err();
+        assert!(error.to_string().contains("display_name"));
+
+        let mut snapshot = schema_snapshot("wist-center", "", &[]);
+        assert!(store.apply_schema(snapshot.clone()).is_err());
+        snapshot.revision = "rev-1".to_string();
+        snapshot.peer = "  ".to_string();
+        assert!(store.apply_schema(snapshot).is_err());
+        assert!(store.list_schemas().unwrap().is_empty());
+    }
+
+    #[test]
+    fn schemas_from_multiple_declaring_peers_are_kept_side_by_side() {
+        let (_dir, store) = store();
+        store
+            .apply_schema(schema_snapshot("wist-center", "rev-1", &["gw-001"]))
+            .unwrap();
+        let mut other = schema_snapshot("wist-hub", "rev-2", &["gw-002"]);
+        other.collections[0].key = "other-collection".to_string();
+        other.collections[0].display_name = Some("其它集合".to_string());
+        store.apply_schema(other).unwrap();
+        let schemas = store.list_schemas().unwrap();
+        assert_eq!(schemas.len(), 2);
+        assert_eq!(schemas[0].peer, "wist-center");
+        assert_eq!(schemas[1].peer, "wist-hub");
+    }
+
+    #[test]
+    fn tombstone_revision_distinguishes_deleted_from_never_filled() {
+        let (_dir, store) = store();
+        subscriber(&store, "wist-center");
+        store
+            .upsert_collection("gateways", &["wist-center".into()], 1)
+            .unwrap();
+        assert_eq!(
+            store.tombstone_revision("gateways", "gw-001").unwrap(),
+            None
+        );
+        store
+            .put_item("gateways", "gw-001", b"v1", "alice", 2)
+            .unwrap();
+        let deletion = store.delete_item("gateways", "gw-001", 3).unwrap();
+        assert_eq!(
+            store.tombstone_revision("gateways", "gw-001").unwrap(),
+            Some(deletion.revision)
+        );
     }
 }

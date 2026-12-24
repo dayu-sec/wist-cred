@@ -43,6 +43,16 @@ pub struct Config {
     pub push: Option<PushConfig>,
     pub onboarding: OnboardingConfig,
     pub trust: TrustConfig,
+    pub secret_schema: SecretSchemaConfig,
+}
+
+#[derive(Debug, Clone)]
+pub struct SecretSchemaConfig {
+    /// 主动拉取订阅者集合定义表的周期（秒）；0 = 关闭自动拉取（仍可手动触发）。
+    pub pull_interval_seconds: u64,
+    /// 允许声明集合定义表的订阅者（默认仅主订阅者 `wist-center`）。
+    /// 空列表 = 不接受任何定义表（失败关闭）。
+    pub allowed_peers: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -441,6 +451,45 @@ struct RawConfig {
     onboarding: RawOnboarding,
     #[serde(default)]
     trust: RawTrust,
+    #[serde(default)]
+    secret_schema: RawSecretSchema,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSecretSchema {
+    #[serde(default = "default_secret_schema_pull_interval")]
+    pull_interval_seconds: u64,
+    #[serde(default = "default_secret_schema_allowed_peers")]
+    allowed_peers: Vec<String>,
+}
+
+impl Default for RawSecretSchema {
+    fn default() -> Self {
+        Self {
+            pull_interval_seconds: default_secret_schema_pull_interval(),
+            allowed_peers: default_secret_schema_allowed_peers(),
+        }
+    }
+}
+
+fn default_secret_schema_pull_interval() -> u64 {
+    300
+}
+
+fn default_secret_schema_allowed_peers() -> Vec<String> {
+    vec!["wist-center".to_string()]
+}
+
+fn normalize_schema_peers(values: Vec<String>) -> Vec<String> {
+    let mut peers: Vec<String> = values
+        .into_iter()
+        .map(|item| item.trim().to_string())
+        .filter(|item| !item.is_empty())
+        .collect();
+    peers.sort();
+    peers.dedup();
+    peers
 }
 
 #[derive(Debug, Deserialize)]
@@ -1005,6 +1054,10 @@ impl RawConfig {
                 pull_interval_seconds: self.trust.pull_interval_seconds,
                 signing_key: bundle_signing,
             },
+            secret_schema: SecretSchemaConfig {
+                pull_interval_seconds: self.secret_schema.pull_interval_seconds,
+                allowed_peers: normalize_schema_peers(self.secret_schema.allowed_peers),
+            },
         })
     }
 }
@@ -1046,6 +1099,23 @@ mod tests {
         assert_eq!(config.onboarding.heartbeat_seconds, 30);
         assert_eq!(config.trust.pull_interval_seconds, 300);
         assert_eq!(config.onboarding.script_ttl_seconds, 900);
+    }
+
+    #[test]
+    fn secret_schema_sources_default_to_primary_subscriber_and_can_be_narrowed() {
+        let config = parse(MINIMAL).expect("valid config");
+        assert_eq!(config.secret_schema.allowed_peers, vec!["wist-center"]);
+        let custom = parse(&format!(
+            "{MINIMAL}\n[secret_schema]\nallowed_peers = [\" other \", \"wist-center\", \"\"]\n"
+        ))
+        .expect("custom config");
+        assert_eq!(
+            custom.secret_schema.allowed_peers,
+            vec!["other", "wist-center"]
+        );
+        let empty = parse(&format!("{MINIMAL}\n[secret_schema]\nallowed_peers = []\n"))
+            .expect("empty config");
+        assert!(empty.secret_schema.allowed_peers.is_empty());
     }
 
     #[test]

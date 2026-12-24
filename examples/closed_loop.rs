@@ -92,6 +92,10 @@ async fn main() -> anyhow::Result<()> {
             include_issuer_keys_in_bundle: false,
             pull_interval_seconds: 300,
         },
+        secret_schema: wist_cred::config::SecretSchemaConfig {
+            pull_interval_seconds: 300,
+            allowed_peers: vec!["wist-center".to_string()],
+        },
     };
 
     // 一个认证系统（有受众才有意义；没有 endpoint = 人工分发模式）。

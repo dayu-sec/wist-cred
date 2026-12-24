@@ -304,6 +304,34 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
+    // 集合定义表主动拉取：与信任锚同一条路径（启动 / 心跳变化 / 周期 / 手动 API）。
+    if let Some(pusher) = push.clone() {
+        let schema_interval = config.secret_schema.pull_interval_seconds;
+        if schema_interval > 0 {
+            let peers_for_pull = peers.clone();
+            let secrets_for_pull = secrets.clone();
+            let allowed_schema_peers = config.secret_schema.allowed_peers.clone();
+            tokio::spawn(async move {
+                wist_cred::schema_pull::run(
+                    pusher,
+                    peers_for_pull,
+                    secrets_for_pull,
+                    5,
+                    schema_interval,
+                    allowed_schema_peers,
+                )
+                .await;
+            });
+            log::info!(
+                "secret schema pull enabled: interval={schema_interval}s (heartbeat/startup on demand)"
+            );
+        } else {
+            log::info!(
+                "secret schema automatic pull disabled (secret_schema.pull_interval_seconds = 0); manual API remains available"
+            );
+        }
+    }
+
     let app = api::router(state);
 
     let listener = tokio::net::TcpListener::bind(&config.server.listen_addr)
@@ -426,6 +454,16 @@ async fn heartbeat_loop(
                                 trust_anchors_revision,
                                 recovered,
                             );
+                        });
+                        let schema_supported = health
+                            .get("secret_schema_supported")
+                            .and_then(Value::as_bool);
+                        let schema_revision = health
+                            .get("secret_schema_revision")
+                            .and_then(Value::as_str)
+                            .map(str::to_string);
+                        peers.update_secret_schema_pull(&peer.name, |item| {
+                            item.note_health(schema_supported, schema_revision, recovered);
                         });
                     }
                     peers.set_health(
