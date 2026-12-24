@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.13.0-alpha] - 2026-12-24
+
+### 新增：集合定义表拉取与资源对账
+
+- 新增 `GET /api/v1/secret-schemas` 与 `POST /api/v1/peers/{name}/secret-schema/pull`：
+  汇总各订阅者声明的集合定义（集合 key、展示名、已知条目 key）并支持手动拉取；
+- 定义表自动拉取：启动首轮 / 心跳 revision 变化 / 周期对账（`[secret_schema] pull_interval_seconds`，
+  默认 300s，0=关闭自动，仍可手动触发），复用 mTLS 通道 `GET /api/v1/internal/secret-schema`；
+- `[secret_schema] allowed_peers` 限定定义表来源（默认仅主订阅者 `wist-center`，空=不接受任何定义表）；
+- 定义表只保存期望快照：不自动创建集合、不写空条目、不产生投递；已有集合同步展示名；
+- 资源条目视图补充待填值（pending）/ 未声明（undeclared）占位、声明者、冲突与缺少订阅者提示，
+  便于按定义创建集合并逐条填值；
+- 拉取失败按退避重试，对端不支持该接口（404/405）时抑制自动重试，手动拉取仍可重试。
+
 ## [0.12.0-alpha] - 2026-12-24
 
 ### 新增：安全资源托管（集合 / 订阅者 / 条目 / 自动投递）
