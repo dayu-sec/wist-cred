@@ -74,6 +74,7 @@ async fn start_with(tag: &str, with_endpoint: bool) -> Harness {
         },
         storage: StorageConfig {
             path: dir.join("credentials.db"),
+            secrets_path: dir.join("secrets.json"),
         },
         issue: IssueConfig {
             digest: "sha256".to_string(),
@@ -157,6 +158,9 @@ async fn start_with(tag: &str, with_endpoint: bool) -> Harness {
         peers: peers.clone(),
         trust: Some(trust),
         issuer_keys: None,
+        secrets: Arc::new(
+            wist_cred::secrets::SecretStore::open(dir.join("secrets.json")).expect("secret store"),
+        ),
     };
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")

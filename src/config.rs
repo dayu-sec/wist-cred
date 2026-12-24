@@ -95,6 +95,8 @@ pub enum AuthMode {
 pub struct StorageConfig {
     /// 自己的小表；**不复用 center 的 PG**（那个库在接入区）。
     pub path: PathBuf,
+    /// 安全资源（集合 / 订阅者 / 密文信封）的落盘位置。
+    pub secrets_path: PathBuf,
 }
 
 #[derive(Debug, Clone)]
@@ -201,6 +203,12 @@ impl SigningKey {
     /// 对一条授权记录签名（小写 hex）。
     pub fn sign(&self, entry: &wist_auth::credential::CredentialEntry) -> anyhow::Result<String> {
         wist_auth::signing::sign_entry(entry, self.alg, &self.pkcs8)
+            .map_err(|err| anyhow::anyhow!(err))
+    }
+
+    /// 对任意规范字节签名（信封推送等新契约复用同一把签发钥）。
+    pub fn sign_bytes(&self, message: &[u8]) -> anyhow::Result<String> {
+        wist_auth::signing::sign_message(message, self.alg, &self.pkcs8)
             .map_err(|err| anyhow::anyhow!(err))
     }
 
@@ -525,12 +533,15 @@ impl Default for RawServer {
 struct RawStorage {
     #[serde(default = "default_storage_path")]
     path: PathBuf,
+    #[serde(default = "default_secrets_path")]
+    secrets_path: PathBuf,
 }
 
 impl Default for RawStorage {
     fn default() -> Self {
         Self {
             path: default_storage_path(),
+            secrets_path: default_secrets_path(),
         }
     }
 }
@@ -683,6 +694,10 @@ fn default_storage_path() -> PathBuf {
     PathBuf::from("state/credentials.db")
 }
 
+fn default_secrets_path() -> PathBuf {
+    PathBuf::from("state/secrets.json")
+}
+
 fn default_peers_path() -> PathBuf {
     PathBuf::from("state/peers.json")
 }
@@ -803,6 +818,10 @@ impl RawConfig {
         let storage_path = expand(env, &self.storage.path.to_string_lossy())?;
         if storage_path.trim().is_empty() {
             bail!("storage.path must not be empty");
+        }
+        let secrets_path = expand(env, &self.storage.secrets_path.to_string_lossy())?;
+        if secrets_path.trim().is_empty() {
+            bail!("storage.secrets_path must not be empty");
         }
 
         let digest = expand(env, &self.issue.digest)?;
@@ -955,6 +974,7 @@ impl RawConfig {
             },
             storage: StorageConfig {
                 path: PathBuf::from(storage_path),
+                secrets_path: PathBuf::from(secrets_path),
             },
             issue: IssueConfig {
                 digest,

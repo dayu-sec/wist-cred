@@ -22,6 +22,13 @@ async fn main() -> anyhow::Result<()> {
     let config = Config::load(config_path.as_deref().map(Path::new))?;
     let store = Store::open(config.storage.path.clone())
         .with_context(|| format!("open store {}", config.storage.path.display()))?;
+    let secrets = wist_cred::secrets::SecretStore::open(config.storage.secrets_path.clone())
+        .with_context(|| {
+            format!(
+                "open secret store {}",
+                config.storage.secrets_path.display()
+            )
+        })?;
 
     // 认证系统注册表：先读自己的表，再导入部署态种子（已有的不覆盖）。
     let peers = Arc::new(
@@ -160,10 +167,11 @@ async fn main() -> anyhow::Result<()> {
 
     let peer_count = peers.list().len();
     log::info!(
-        "wist-cred starting: listen={} mode={:?} storage={} peers={} push={} peer_signing={} record_signing={} trust_anchors={} bundle_signing={} heartbeat={}s",
+        "wist-cred starting: listen={} mode={:?} storage={} secrets={} peers={} push={} peer_signing={} record_signing={} trust_anchors={} bundle_signing={} heartbeat={}s",
         config.server.listen_addr,
         config.server.mode,
         config.storage.path.display(),
+        config.storage.secrets_path.display(),
         peer_count,
         push.is_some(),
         signer.is_some(),
@@ -202,6 +210,7 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
+    let secrets = Arc::new(secrets);
     let state = AppState {
         config: Arc::new(config.clone()),
         store: Arc::new(store),
@@ -211,6 +220,7 @@ async fn main() -> anyhow::Result<()> {
         peers: peers.clone(),
         trust: Some(trust.clone()),
         issuer_keys: issuer_keys.clone(),
+        secrets: secrets.clone(),
     };
 
     // issuer root 自动轮换：cred 内置定时任务（`issuer_root_rotate_days > 0` 时启用）。
@@ -229,13 +239,23 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
+    // 安全资源投递 outbox：后台自动重试 + 订阅者离线后补推。
+    {
+        let delivery_state = state.clone();
+        tokio::spawn(async move {
+            wist_cred::delivery::run(delivery_state, Duration::from_secs(5)).await;
+        });
+        log::info!("secret delivery outbox worker enabled: tick=5s");
+    }
+
     // 心跳：只有配了推送客户端（有 mTLS 身份）才有意义 ——
     // 「能握手」比「能 ping 通」有意义得多，证书过期/链不对/时间偏都会在这里暴露。
     if let (Some(pusher), 1..) = (push.clone(), config.onboarding.heartbeat_seconds) {
         let peers = peers.clone();
+        let secrets = secrets.clone();
         let interval = config.onboarding.heartbeat_seconds;
         tokio::spawn(async move {
-            heartbeat_loop(pusher, peers, interval).await;
+            heartbeat_loop(pusher, peers, secrets, interval).await;
         });
     } else if config.onboarding.heartbeat_seconds > 0 {
         log::warn!("heartbeat is enabled but [push] is not configured; skipping probes");
@@ -299,11 +319,20 @@ async fn main() -> anyhow::Result<()> {
 }
 
 /// 周期性探测每个认证系统。状态只留在内存里：重启后先显示"未知"，等第一次探测。
-async fn heartbeat_loop(pusher: Arc<Pusher>, peers: Arc<PeerRegistry>, seconds: u64) {
+async fn heartbeat_loop(
+    pusher: Arc<Pusher>,
+    peers: Arc<PeerRegistry>,
+    secrets: Arc<wist_cred::secrets::SecretStore>,
+    seconds: u64,
+) {
     let mut ticker = tokio::time::interval(Duration::from_secs(seconds));
     // 只提醒一次的集合：没地址的 peer 每个周期都会被跳过，逐轮打 warn 只会淹掉日志。
     // 地址补上之后从集合里移除，将来再被清空还能重新提醒。
     let mut warned: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // 同样只提醒一次：可达但 /healthz 没上报 secret_public_key，且它被某个集合订阅。
+    // 典型原因是订阅者还在跑不支持安全资源的旧版本（或没启用秘密存储）。
+    let mut missing_key_warned: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
     loop {
         ticker.tick().await;
         for peer in peers.list() {
@@ -339,6 +368,32 @@ async fn heartbeat_loop(pusher: Arc<Pusher>, peers: Arc<PeerRegistry>, seconds: 
                         );
                     }
                     if let Some(health) = health {
+                        // 订阅者上线后会上报自己的安全资源公钥：首次见到就自动登记，
+                        // 页面不必再人工粘贴（手动登记仍保留作兜底）。
+                        if let Some(public_key) =
+                            health.get("secret_public_key").and_then(Value::as_str)
+                        {
+                            missing_key_warned.remove(&peer.name);
+                            match secrets.ensure_key(&peer.name, public_key, now) {
+                                Ok(Some(key)) => log::info!(
+                                    "subscriber secret key auto-registered from heartbeat: peer={} kid={}",
+                                    key.peer,
+                                    key.kid
+                                ),
+                                Ok(None) => {}
+                                Err(error) => log::warn!(
+                                    "subscriber secret key from heartbeat rejected: peer={} error={error}",
+                                    peer.name
+                                ),
+                            }
+                        } else if secrets.is_subscribed(&peer.name).unwrap_or(false)
+                            && missing_key_warned.insert(peer.name.clone())
+                        {
+                            log::warn!(
+                                "auth system {} is reachable but its /healthz reports no secret_public_key while it is subscribed to a secret collection: upgrade it to a version with resource-secret support and enable its secret store",
+                                peer.name
+                            );
+                        }
                         let algs: Vec<String> = health
                             .get("supported_sig_algs")
                             .and_then(Value::as_array)

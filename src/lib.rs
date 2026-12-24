@@ -9,12 +9,14 @@
 
 pub mod api;
 pub mod config;
+pub mod delivery;
 pub mod error;
 pub mod issuer_keys;
 pub mod issuer_root_rotation;
 pub mod onboarding;
 pub mod peers;
 pub mod push;
+pub mod secrets;
 pub mod store;
 pub mod trust;
 pub mod trust_pull;

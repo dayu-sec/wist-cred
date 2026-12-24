@@ -457,6 +457,109 @@ impl Pusher {
         })
     }
 
+    fn sign_canonical(
+        &self,
+        action: &'static str,
+        canonical: &[u8],
+    ) -> Result<Option<(Option<String>, String)>, PushError> {
+        let guard = self.signing.read().unwrap_or_else(|err| err.into_inner());
+        let Some(signing) = guard.as_ref() else {
+            return Ok(None);
+        };
+        let alg = signing.alg();
+        let signature = signing
+            .sign_bytes(canonical)
+            .map_err(|error| PushError::Internal {
+                action,
+                detail: format!("{error:#}"),
+            })?;
+        let alg_name = if alg == SignatureAlgorithm::Ed25519 {
+            None
+        } else {
+            Some(alg.as_str().to_string())
+        };
+        Ok(Some((alg_name, signature)))
+    }
+
+    /// 推送一条资源条目（密文信封）。返回对端的 JSON 响应。
+    pub async fn push_secret(
+        &self,
+        peer: &str,
+        origin: &str,
+        item: &crate::secrets::SecretItem,
+    ) -> Result<Value, PushError> {
+        let url = format!("{}/api/v1/internal/secrets", origin.trim_end_matches('/'));
+        let canonical = wist_auth::envelope::canonical_secret_bytes(
+            peer,
+            &item.collection,
+            &item.key,
+            item.revision,
+            &item.cek_id,
+            &item.envelope,
+        );
+        let mut body = json!({
+            "audience": peer,
+            "collection": item.collection,
+            "key": item.key,
+            "revision": item.revision,
+            "cek_id": item.cek_id,
+            "envelope": item.envelope,
+        });
+        if let Some((alg, signature)) = self.sign_canonical("secret-put", &canonical)? {
+            if let Some(alg) = alg {
+                body["signature_algorithm"] = json!(alg);
+            }
+            body["signature"] = json!(signature);
+        }
+        let result = self.put_json("secret-put", peer, &url, &body).await;
+        logged_push("secret-put", peer, &url, result)
+    }
+
+    /// 推送条目删除（推墓碑）。
+    pub async fn push_secret_delete(
+        &self,
+        peer: &str,
+        origin: &str,
+        deletion: &crate::secrets::SecretDeletion,
+    ) -> Result<Value, PushError> {
+        let url = format!(
+            "{}/api/v1/internal/secrets/{}/{}/delete",
+            origin.trim_end_matches('/'),
+            deletion.collection,
+            deletion.key
+        );
+        let canonical = wist_auth::envelope::canonical_secret_delete_bytes(
+            peer,
+            &deletion.collection,
+            &deletion.key,
+            deletion.revision,
+        );
+        let mut body = json!({
+            "audience": peer,
+            "revision": deletion.revision,
+        });
+        if let Some((alg, signature)) = self.sign_canonical("secret-delete", &canonical)? {
+            if let Some(alg) = alg {
+                body["signature_algorithm"] = json!(alg);
+            }
+            body["signature"] = json!(signature);
+        }
+        let response = self
+            .client
+            .post(&url)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|error| unreachable("secret-delete", peer, &url, &error))?;
+        let status = response.status();
+        let text = response.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(rejected("secret-delete", peer, &url, status, &text));
+        }
+        let result = Ok(serde_json::from_str::<Value>(&text).unwrap_or(Value::Null));
+        logged_push("secret-delete", peer, &url, result)
+    }
+
     /// 推送当前签好名的 trust bundle（PUT）。返回对端的 JSON 响应（`revision/accepted/applied`）。
     pub async fn push_trust_bundle(
         &self,

@@ -41,7 +41,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use axum::extract::{ConnectInfo, Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -89,6 +89,8 @@ pub struct AppState {
     pub trust: Option<Arc<TrustService>>,
     /// issuer keyset（配了 root key + signing_dir 时存在）。
     pub issuer_keys: Option<Arc<IssuerKeyService>>,
+    /// 安全资源（集合 / 订阅者公钥 / 条目密文）。
+    pub secrets: Arc<crate::secrets::SecretStore>,
 }
 
 pub fn router(state: AppState) -> Router {
@@ -122,6 +124,31 @@ pub fn router(state: AppState) -> Router {
         // 删除认证系统：只从注册表里去掉（不再推、不再探），它已签发的凭据**不**跟着吊销。
         .route("/api/v1/peers/{name}", delete(delete_peer))
         .route("/api/v1/peers/{name}/endpoint", post(set_peer_endpoint))
+        // 安全资源（订阅者秘密）：集合 / 订阅者公钥 / 条目密文。
+        .route("/api/v1/secret-collections", get(list_secret_collections))
+        .route(
+            "/api/v1/secret-collections/{name}",
+            put(put_secret_collection).delete(delete_secret_collection),
+        )
+        .route(
+            "/api/v1/secret-collections/{name}/items",
+            get(list_secret_items),
+        )
+        .route(
+            "/api/v1/secret-collections/{name}/items/{key}",
+            get(get_secret_item)
+                .put(put_secret_item)
+                .delete(delete_secret_item),
+        )
+        .route(
+            "/api/v1/secret-collections/{name}/items/{key}/redeliver",
+            post(redeliver_secret_item),
+        )
+        .route("/api/v1/secret-keys", get(list_secret_keys))
+        .route(
+            "/api/v1/peers/{name}/secret-key",
+            put(register_peer_secret_key),
+        )
         // 手动拉取信任锚（与后台自动拉取共用同一执行路径；同步返回本轮结果）。
         .route(
             "/api/v1/peers/{name}/trust-anchors/pull",
@@ -3148,6 +3175,425 @@ fn is_subject_char(character: char) -> bool {
     character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | '-')
 }
 
+// ── 安全资源（订阅者秘密）────────────────────────────────────────────
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpsertSecretCollectionRequest {
+    subscribers: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PutSecretItemRequest {
+    value: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RegisterSecretKeyRequest {
+    public_key: String,
+}
+
+fn secret_error(error: crate::secrets::SecretError) -> Response {
+    let status = StatusCode::from_u16(error.status()).unwrap_or(StatusCode::BAD_REQUEST);
+    err(status, error.code(), error.to_string())
+}
+
+fn secret_item_view(item: &crate::secrets::SecretItem) -> Value {
+    json!({
+        "collection": item.collection,
+        "key": item.key,
+        "revision": item.revision,
+        "cek_id": item.cek_id,
+        "updated_at": item.updated_at,
+        "updated_by": item.updated_by,
+        "subscribers": item.deliveries.keys().collect::<Vec<_>>(),
+        "deliveries": item.deliveries,
+    })
+}
+
+async fn list_secret_collections(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(denied) = authorize(&state.config, peer, &headers) {
+        return denied.into_response();
+    }
+    match state.secrets.list_collections() {
+        Ok(collections) => {
+            let views: Vec<Value> = collections
+                .into_iter()
+                .map(|collection| {
+                    let items = state
+                        .secrets
+                        .list_items(&collection.name)
+                        .map(|items| items.len())
+                        .unwrap_or(0);
+                    json!({
+                        "name": collection.name,
+                        "subscribers": collection.subscribers,
+                        "created_at": collection.created_at,
+                        "updated_at": collection.updated_at,
+                        "items": items,
+                    })
+                })
+                .collect();
+            Json(json!({ "collections": views })).into_response()
+        }
+        Err(error) => secret_error(error),
+    }
+}
+
+async fn put_secret_collection(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    AxumPath(name): AxumPath<String>,
+    Json(body): Json<UpsertSecretCollectionRequest>,
+) -> Response {
+    let operator = match authorize(&state.config, peer, &headers) {
+        Ok(operator) => operator,
+        Err(denied) => return denied.into_response(),
+    };
+    match state
+        .secrets
+        .upsert_collection(&name, &body.subscribers, now_secs())
+    {
+        Ok(collection) => {
+            log::info!(
+                "secret collection saved: name={} subscribers={:?} by={}",
+                collection.name,
+                collection.subscribers,
+                operator
+            );
+            Json(json!({
+                "name": collection.name,
+                "subscribers": collection.subscribers,
+                "created_at": collection.created_at,
+                "updated_at": collection.updated_at,
+            }))
+            .into_response()
+        }
+        Err(error) => secret_error(error),
+    }
+}
+
+async fn delete_secret_collection(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    AxumPath(name): AxumPath<String>,
+) -> Response {
+    if let Err(denied) = authorize(&state.config, peer, &headers) {
+        return denied.into_response();
+    }
+    match state.secrets.delete_collection(&name) {
+        Ok(removed) => Json(json!({
+            "deleted": true,
+            "collection": removed.name,
+        }))
+        .into_response(),
+        Err(error) => secret_error(error),
+    }
+}
+
+async fn list_secret_items(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    AxumPath(name): AxumPath<String>,
+) -> Response {
+    if let Err(denied) = authorize(&state.config, peer, &headers) {
+        return denied.into_response();
+    }
+    match state.secrets.list_items(&name) {
+        Ok(items) => {
+            let views: Vec<Value> = items.iter().map(secret_item_view).collect();
+            Json(json!({ "collection": name, "items": views })).into_response()
+        }
+        Err(error) => secret_error(error),
+    }
+}
+
+async fn get_secret_item(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    AxumPath((name, key)): AxumPath<(String, String)>,
+) -> Response {
+    if let Err(denied) = authorize(&state.config, peer, &headers) {
+        return denied.into_response();
+    }
+    match state.secrets.get_item(&name, &key) {
+        Ok(Some(item)) => Json(secret_item_view(&item)).into_response(),
+        Ok(None) => err(
+            StatusCode::NOT_FOUND,
+            "secret_not_found",
+            format!("secret {name}/{key} does not exist"),
+        ),
+        Err(error) => secret_error(error),
+    }
+}
+
+async fn put_secret_item(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    AxumPath((name, key)): AxumPath<(String, String)>,
+    Json(body): Json<PutSecretItemRequest>,
+) -> Response {
+    let operator = match authorize(&state.config, peer, &headers) {
+        Ok(operator) => operator,
+        Err(denied) => return denied.into_response(),
+    };
+    let item =
+        match state
+            .secrets
+            .put_item(&name, &key, body.value.as_bytes(), &operator, now_secs())
+        {
+            Ok(item) => item,
+            Err(error) => return secret_error(error),
+        };
+    log::info!(
+        "secret item published: {}/{} revision={} by={}",
+        item.collection,
+        item.key,
+        item.revision,
+        operator
+    );
+    let deliveries = push_secret_item(&state, &item).await;
+    let item = state
+        .secrets
+        .get_item(&name, &key)
+        .ok()
+        .flatten()
+        .unwrap_or(item);
+    Json(json!({
+        "item": secret_item_view(&item),
+        "deliveries": deliveries,
+    }))
+    .into_response()
+}
+
+async fn delete_secret_item(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    AxumPath((name, key)): AxumPath<(String, String)>,
+) -> Response {
+    let operator = match authorize(&state.config, peer, &headers) {
+        Ok(operator) => operator,
+        Err(denied) => return denied.into_response(),
+    };
+    let deletion = match state.secrets.delete_item(&name, &key, now_secs()) {
+        Ok(deletion) => deletion,
+        Err(error) => return secret_error(error),
+    };
+    log::info!(
+        "secret item deleted: {}/{} revision={} by={}",
+        deletion.collection,
+        deletion.key,
+        deletion.revision,
+        operator
+    );
+    let deliveries = push_secret_deletion(&state, &deletion).await;
+    Json(json!({
+        "deleted": true,
+        "collection": deletion.collection,
+        "key": deletion.key,
+        "revision": deletion.revision,
+        "deliveries": deliveries,
+    }))
+    .into_response()
+}
+
+async fn redeliver_secret_item(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    AxumPath((name, key)): AxumPath<(String, String)>,
+) -> Response {
+    if let Err(denied) = authorize(&state.config, peer, &headers) {
+        return denied.into_response();
+    }
+    let item = match state.secrets.get_item(&name, &key) {
+        Ok(Some(item)) => item,
+        Ok(None) => {
+            return err(
+                StatusCode::NOT_FOUND,
+                "secret_not_found",
+                format!("secret {name}/{key} does not exist"),
+            );
+        }
+        Err(error) => return secret_error(error),
+    };
+    let deliveries = push_secret_item(&state, &item).await;
+    let item = state
+        .secrets
+        .get_item(&name, &key)
+        .ok()
+        .flatten()
+        .unwrap_or(item);
+    Json(json!({
+        "item": secret_item_view(&item),
+        "deliveries": deliveries,
+    }))
+    .into_response()
+}
+
+async fn list_secret_keys(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(denied) = authorize(&state.config, peer, &headers) {
+        return denied.into_response();
+    }
+    match state.secrets.list_keys() {
+        Ok(keys) => Json(json!({ "keys": keys })).into_response(),
+        Err(error) => secret_error(error),
+    }
+}
+
+async fn register_peer_secret_key(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    AxumPath(name): AxumPath<String>,
+    Json(body): Json<RegisterSecretKeyRequest>,
+) -> Response {
+    let operator = match authorize(&state.config, peer, &headers) {
+        Ok(operator) => operator,
+        Err(denied) => return denied.into_response(),
+    };
+    if !state.peers.contains(&name) {
+        return err(
+            StatusCode::NOT_FOUND,
+            "peer_not_found",
+            format!("auth system {name:?} is not registered"),
+        );
+    }
+    match state
+        .secrets
+        .register_key(&name, &body.public_key, now_secs())
+    {
+        Ok(key) => {
+            log::info!(
+                "subscriber secret key registered: peer={} kid={} by={}",
+                key.peer,
+                key.kid,
+                operator
+            );
+            Json(json!({ "key": key })).into_response()
+        }
+        Err(error) => secret_error(error),
+    }
+}
+
+/// 把条目推给它的全部订阅者，并记录每次推送结果。
+async fn push_secret_item(state: &AppState, item: &crate::secrets::SecretItem) -> Vec<Value> {
+    let subscribers: Vec<String> = item.deliveries.keys().cloned().collect();
+    let mut tasks = tokio::task::JoinSet::new();
+    for subscriber in subscribers {
+        let state = state.clone();
+        let item = item.clone();
+        tasks.spawn(async move {
+            let outcome =
+                crate::delivery::push_item_to_subscriber(&state, &item, &subscriber).await;
+            (subscriber, outcome)
+        });
+    }
+
+    let mut results = Vec::new();
+    while let Some(joined) = tasks.join_next().await {
+        let Ok((subscriber, outcome)) = joined else {
+            continue;
+        };
+        let _ = state.secrets.mark_delivery(
+            &item.collection,
+            &item.key,
+            item.revision,
+            &subscriber,
+            outcome.clone(),
+            now_secs(),
+        );
+        match outcome {
+            Ok(()) => results.push(json!({
+                "subscriber": subscriber,
+                "delivered": true,
+            })),
+            Err(error) => {
+                log::warn!(
+                    "push secret {}/{} revision {} to {subscriber} failed: {error}",
+                    item.collection,
+                    item.key,
+                    item.revision
+                );
+                results.push(json!({
+                    "subscriber": subscriber,
+                    "delivered": false,
+                    "error": error,
+                }));
+            }
+        }
+    }
+    results
+}
+
+/// 把删除推给订阅者（墓碑）。
+async fn push_secret_deletion(
+    state: &AppState,
+    deletion: &crate::secrets::SecretDeletion,
+) -> Vec<Value> {
+    let mut tasks = tokio::task::JoinSet::new();
+    for subscriber in deletion.subscribers.clone() {
+        let state = state.clone();
+        let deletion = deletion.clone();
+        tasks.spawn(async move {
+            let outcome =
+                crate::delivery::push_deletion_to_subscriber(&state, &deletion, &subscriber).await;
+            (subscriber, outcome)
+        });
+    }
+
+    let mut results = Vec::new();
+    while let Some(joined) = tasks.join_next().await {
+        let Ok((subscriber, outcome)) = joined else {
+            continue;
+        };
+        let _ = state.secrets.mark_delete_delivery(
+            &deletion.collection,
+            &deletion.key,
+            deletion.revision,
+            &subscriber,
+            outcome.clone(),
+            now_secs(),
+        );
+        match outcome {
+            Ok(()) => results.push(json!({
+                "subscriber": subscriber,
+                "delivered": true,
+            })),
+            Err(error) => {
+                log::warn!(
+                    "push secret deletion {}/{} revision {} to {subscriber} failed: {error}",
+                    deletion.collection,
+                    deletion.key,
+                    deletion.revision
+                );
+                results.push(json!({
+                    "subscriber": subscriber,
+                    "delivered": false,
+                    "error": error,
+                }));
+            }
+        }
+    }
+    results
+}
+
 fn summary(record: &CredentialRecord) -> Value {
     json!({
         "credential_id": record.credential_id,
@@ -3380,6 +3826,7 @@ mod tests {
                 server,
                 storage: StorageConfig {
                     path: dir.path.join("credentials.db"),
+                    secrets_path: dir.path.join("secrets.json"),
                 },
                 issue: IssueConfig {
                     digest: "sha256".to_string(),
@@ -3412,6 +3859,10 @@ mod tests {
                 },
             };
             let store = Store::open(config.storage.path.clone()).expect("open store");
+            let secrets = Arc::new(
+                crate::secrets::SecretStore::open(dir.path.join("secrets.json"))
+                    .expect("secret store"),
+            );
             let trust = Arc::new(
                 TrustService::open(config.trust.store_path.clone(), None, 30)
                     .expect("open trust service"),
@@ -3427,6 +3878,7 @@ mod tests {
                     peers,
                     trust: Some(trust),
                     issuer_keys: None,
+                    secrets,
                 },
             }
         }

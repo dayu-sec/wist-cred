@@ -38,6 +38,12 @@ struct Args {
     issuer_public_key: Option<String>,
     /// 从文件读公钥（接入包落下的 `issuer-signing.pub`）。
     issuer_public_key_file: Option<PathBuf>,
+    /// 安全资源订阅：密文信封缓存（与 `--secret-key` 成对给）。
+    secret_store: Option<PathBuf>,
+    /// 安全资源订阅：订阅者 X25519 私钥（与 `--secret-store` 成对给）。
+    secret_key: Option<PathBuf>,
+    /// 宿主读取接口的本地监听地址（`GET /api/v1/secrets/...`；仅联调）。
+    secret_listen: Option<String>,
     verify_endpoint: bool,
 }
 
@@ -101,6 +107,16 @@ async fn run(args: Args) -> ExitCode {
             }
         };
     }
+    match (&args.secret_store, &args.secret_key) {
+        (Some(store), Some(key)) => {
+            config = config.secret_store(store, key);
+        }
+        (None, None) => {}
+        _ => {
+            eprintln!("--secret-store and --secret-key must be given together");
+            return ExitCode::from(2);
+        }
+    }
 
     let peer = match Peer::open(config) {
         Ok(peer) => peer,
@@ -139,11 +155,41 @@ async fn run(args: Args) -> ExitCode {
     );
     println!("  可验角色      {:?}", args.roles);
     println!("  摘要表        {}", args.store.display());
+    if let (Some(store), Some(_)) = (&args.secret_store, &args.secret_key) {
+        println!("  安全资源密文  {}", store.display());
+        if let (Some(public_key), Some(kid)) = (peer.secret_public_key_hex(), peer.secret_kid()) {
+            println!("  订阅者公钥    {public_key}（kid={kid}）");
+        }
+        if let Some(addr) = &args.secret_listen {
+            println!("  宿主读取接口  http://{addr}/api/v1/secrets/...（仅联调）");
+        }
+    }
     println!();
     println!(
         "把它填回 cred：收数地址 = https://{listen}{}",
         args.base_path
     );
+
+    if let Some(addr) = &args.secret_listen {
+        let listen: std::net::SocketAddr = match addr.parse() {
+            Ok(addr) => addr,
+            Err(err) => {
+                eprintln!("invalid --secret-listen {addr:?}: {err}");
+                return ExitCode::from(2);
+            }
+        };
+        let app = peer.secret_router();
+        tokio::spawn(async move {
+            match tokio::net::TcpListener::bind(listen).await {
+                Ok(listener) => {
+                    if let Err(err) = axum::serve(listener, app).await {
+                        eprintln!("secret host API server failed: {err}");
+                    }
+                }
+                Err(err) => eprintln!("bind --secret-listen {listen}: {err}"),
+            }
+        });
+    }
 
     let result = if args.verify_endpoint {
         serve_with_verify(peer, listen, files).await
@@ -187,6 +233,9 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Args, String> {
         base_path: DEFAULT_BASE_PATH.to_string(),
         issuer_public_key: None,
         issuer_public_key_file: None,
+        secret_store: None,
+        secret_key: None,
+        secret_listen: None,
         verify_endpoint: false,
     };
 
@@ -233,6 +282,13 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Args, String> {
                 parsed.issuer_public_key_file =
                     Some(PathBuf::from(value(&mut args, "--issuer-public-key-file")?))
             }
+            "--secret-store" => {
+                parsed.secret_store = Some(PathBuf::from(value(&mut args, "--secret-store")?))
+            }
+            "--secret-key" => {
+                parsed.secret_key = Some(PathBuf::from(value(&mut args, "--secret-key")?))
+            }
+            "--secret-listen" => parsed.secret_listen = Some(value(&mut args, "--secret-listen")?),
             "--verify-endpoint" => parsed.verify_endpoint = true,
             "-h" | "--help" => return Err("help".to_string()),
             other => return Err(format!("unknown flag {other:?}")),
@@ -266,5 +322,8 @@ fn usage() -> &'static str {
   --base-path <path>     接收路径前缀（默认 /api/v1/internal/credentials）
   --issuer-public-key <hex>  签发方 Ed25519 公钥（裸 32 字节 hex；给了就要求验签）
   --issuer-public-key-file <path>  从文件读公钥（接入包落下的 issuer-signing.pub）
+  --secret-store <file>  安全资源密文缓存（与 --secret-key 成对）
+  --secret-key <file>    订阅者 X25519 私钥（0600，不存在时自动生成）
+  --secret-listen <addr> 宿主读取接口监听（仅联调）
   --verify-endpoint      额外挂 POST /verify（仅联调）"
 }

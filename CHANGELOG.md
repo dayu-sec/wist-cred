@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.12.0-alpha] - 2026-12-24
+
+### 新增：安全资源托管（集合 / 订阅者 / 条目 / 自动投递）
+
+- 资源集合与条目：`/api/v1/secret-collections[/{name}]`、`/…/items[/{key}]`、
+  `/…/items/{key}/redeliver`、`/api/v1/secret-keys`、`PUT /api/v1/peers/{name}/secret-key`；
+- 集合创建后订阅者固化（空订阅者拒绝；变更返回 `409 secret_collection_subscribers_locked`）；
+- 发布时用订阅者 X25519 公钥做信封加密（每条目随机 CEK，每个订阅者一份 `wrapped_cek`），
+  落盘只有密文；推送携带 canonical 字节签名；
+- 订阅者公钥自动登记：心跳从 peer `/healthz` 拉取 `secret_public_key`（`ensure_key`）；
+  订阅者可达但未上报公钥且被订阅时给一次性 warn；
+- 持久化 outbox：发布/删除失败按 `5→15→30→60→120→300s` 退避自动重试，离线恢复后自动补推，
+  cred 重启后续推；删除墓碑也能补推；
+- 配置新增 `storage.secrets_path`（默认 `state/secrets.json`）；
+- 下发到验证方的 push 契约带入规范字节签名与删除移除（信封由 `wist-auth` `envelope` 提供）。
+
 ## [0.11.0-alpha] - 2026-12-21
 
 ### 新增：主动拉取认证系统的信任证书

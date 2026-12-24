@@ -59,6 +59,7 @@ async fn main() -> anyhow::Result<()> {
         },
         storage: StorageConfig {
             path: cred_store_path.clone(),
+            secrets_path: dir.join("secrets.json"),
         },
         issue: IssueConfig {
             digest: "sha256".to_string(),
@@ -120,6 +121,9 @@ async fn main() -> anyhow::Result<()> {
         peers,
         trust: None,
         issuer_keys: None,
+        secrets: Arc::new(wist_cred::secrets::SecretStore::open(
+            dir.join("secrets.json"),
+        )?),
     };
 
     // ── ① 签发 ──────────────────────────────────────────────
